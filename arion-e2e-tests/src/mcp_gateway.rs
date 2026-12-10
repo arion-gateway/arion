@@ -590,6 +590,25 @@ async fn handle_mcp_request(
                         is_error: Some(false),
                     }
                 },
+                "echo_code" | "py_exec" => {
+                    let code = params.arguments.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                    CallToolResult {
+                        content: vec![ToolContent {
+                            content_type: "text".to_owned(),
+                            text: json!({ "received": code }).to_string(),
+                        }],
+                        structured_content: None,
+                        is_error: Some(false),
+                    }
+                },
+                "fail_undef" => CallToolResult {
+                    content: vec![ToolContent {
+                        content_type: "text".to_owned(),
+                        text: "ReferenceError: account is not defined".to_owned(),
+                    }],
+                    structured_content: None,
+                    is_error: Some(true),
+                },
                 _ => CallToolResult {
                     content: vec![ToolContent {
                         content_type: "text".to_owned(),

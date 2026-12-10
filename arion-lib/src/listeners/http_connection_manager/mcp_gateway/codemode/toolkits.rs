@@ -157,8 +157,19 @@ impl ToolkitEntry {
             let input_schema = schema_text(&entry.input_schema);
             let output_schema = schema_text(&entry.output_schema);
             let qualified_name = id.qualified_name();
+            let upstream_code_line = entry
+                .upstream_code
+                .as_ref()
+                .map(|uc| {
+                    format!(
+                        "\nUpstream code: {} (argument \"{}\", wrap with upstream.code(...))",
+                        uc.language.as_str(),
+                        uc.code_argument
+                    )
+                })
+                .unwrap_or_default();
             format!(
-                "\n\n{qualified_name}\nInvocation: tools[\"{qualified_name}\"](arguments)\nDescription: {}\nInput schema:\n{input_schema}\nOutput schema:\n{output_schema}",
+                "\n\n{qualified_name}\nInvocation: tools[\"{qualified_name}\"](arguments){upstream_code_line}\nDescription: {}\nInput schema:\n{input_schema}\nOutput schema:\n{output_schema}",
                 entry.description
             )
         });
@@ -221,6 +232,7 @@ mod tests {
             rbac: None,
             embedding: EmbeddingVector::default(),
             disclosure_mode: DisclosureMode::Progressive,
+            upstream_code: None,
         }
     }
 

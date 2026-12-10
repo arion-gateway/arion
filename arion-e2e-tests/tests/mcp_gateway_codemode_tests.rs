@@ -17,12 +17,15 @@
 //! Requires the arion binary to be built with the codemode feature:
 //! `cargo build --features codemode` (or point `ARION_BIN` at such a build).
 
+use arion_data_plane_api::envoy_data_plane_api::arion::extensions::filters::http::mcp::mcp_gateway::v3::upstream_code;
 use arion_e2e_tests::config_builder::{
-    ClusterBuilder, EndpointBuilder, McpCodeModeBuilder, McpGatewayBuilder, McpGatewayHttpConfigBuilder,
-    McpRestBackendBuilder, McpToolBuilder, McpToolkitBuilder, inline_string_data_source, mcp_resource_id,
+    ClusterBuilder, DynamicMcpServerBuilder, EndpointBuilder, McpCodeModeBuilder, McpGatewayBuilder,
+    McpGatewayHttpConfigBuilder, McpRestBackendBuilder, McpServerBackendBuilder, McpToolBuilder, McpToolkitBuilder,
+    UpstreamCodeBuilder, inline_string_data_source, mcp_resource_id,
 };
 use arion_e2e_tests::{
-    ArionInstance, HarnessError, McpTestClient, PreConfiguredResponse, SpawnOptions, TestBackend, XdsEnabledHarness,
+    ArionInstance, HarnessError, McpTestClient, McpTool, MockMcpServer, PreConfiguredResponse, SpawnOptions,
+    TestBackend, XdsEnabledHarness,
 };
 use serde_json::json;
 
@@ -325,4 +328,215 @@ async fn test_codemode_xds_toolkit_add_update_reject_and_remove() {
         Some("not_found")
     );
     harness.shutdown();
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_codemode_arion_to_arion_upstream_code() {
+    let crm_backend = TestBackend::start().await.unwrap_or_else(|error| panic!("Failed to start CRM backend: {error}"));
+    crm_backend.set_default_response(PreConfiguredResponse::with_body(r#"{"customer":"acme","tier":"gold"}"#)).await;
+
+    let upstream_gateway = McpGatewayBuilder::new("upstream-codemode", SERVER_VERSION)
+        .tool(
+            McpToolBuilder::new("crm", "find_customer", "Find a customer")
+                .input_schema(inline_string_data_source(
+                    r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
+                ))
+                .rest_backend(McpRestBackendBuilder::new("crm_cluster", "GET", "/customer")),
+        )
+        .code_mode(McpCodeModeBuilder::new());
+    let upstream_config = McpGatewayHttpConfigBuilder::new(upstream_gateway)
+        .build_bootstrap([ClusterBuilder::new("crm_cluster").endpoint(EndpointBuilder::from_socket_addr(crm_backend.addr()))])
+        .build_to_temp()
+        .unwrap_or_else(|error| panic!("Failed to build upstream config: {error}"));
+    let upstream_arion = ArionInstance::spawn_auto_port(&upstream_config, "http", SpawnOptions::default())
+        .await
+        .unwrap_or_else(|error| panic!("Failed to spawn upstream Arion: {error}"));
+    let upstream_addr =
+        upstream_arion.listener_addr().unwrap_or_else(|| panic!("Upstream Arion did not report listener address"));
+
+    // No explicit upstream_code config: downstream discovers it from upstream's _meta["arion/codeMode"].
+    let downstream_gateway = McpGatewayBuilder::new("downstream-codemode", SERVER_VERSION)
+        .dynamic_server(DynamicMcpServerBuilder::new("up", "Upstream billing gateway.", "up_cluster", "/mcp"))
+        .code_mode(McpCodeModeBuilder::new());
+    let downstream_config = McpGatewayHttpConfigBuilder::new(downstream_gateway)
+        .build_bootstrap([ClusterBuilder::new("up_cluster").endpoint(EndpointBuilder::from_socket_addr(upstream_addr))])
+        .build_to_temp()
+        .unwrap_or_else(|error| panic!("Failed to build downstream config: {error}"));
+    let downstream_arion = ArionInstance::spawn_auto_port(&downstream_config, "http", SpawnOptions::default())
+        .await
+        .unwrap_or_else(|error| panic!("Failed to spawn downstream Arion: {error}"));
+    let downstream_addr =
+        downstream_arion.listener_addr().unwrap_or_else(|| panic!("Downstream Arion did not report listener address"));
+
+    let mut client = McpTestClient::new(downstream_addr);
+    client.initialize().await.unwrap_or_else(|error| panic!("Failed to initialize MCP client: {error}"));
+
+    let listed = client.list_tools().await.unwrap_or_else(|error| panic!("Failed to list tools: {error}"));
+    let description = listed.tools[0].description.as_str();
+    assert!(description.contains("Upstream billing gateway."), "{description}");
+    assert!(description.contains("[upstream code: execute (typescript)]"), "{description}");
+    assert!(description.contains("upstream.code("), "{description}");
+
+    let script = r#"
+        const res = await tools["up.execute"]({
+          code: upstream.code(async (args: { id: string }) => {
+            console.log("looking up", args.id);
+            const customer = await tools["crm.find_customer"]({ id: args.id });
+            if (!customer.ok) return customer;
+            return { requested: args.id, raw: customer.data };
+          }, { id: "cust_42" }),
+        });
+        return res;
+    "#;
+    let result = client
+        .call_tool("execute", json!({ "code": script }))
+        .await
+        .unwrap_or_else(|error| panic!("Failed to call downstream execute: {error}"));
+    let structured = result.structured_content.unwrap_or_else(|| panic!("execute returned no structured content"));
+    assert_eq!(structured.pointer("/status").and_then(serde_json::Value::as_str), Some("completed"), "{structured}");
+    assert_eq!(structured.pointer("/result/ok").and_then(serde_json::Value::as_bool), Some(true), "{structured}");
+    assert_eq!(
+        structured.pointer("/result/data/requested").and_then(serde_json::Value::as_str),
+        Some("cust_42"),
+        "{structured}"
+    );
+    assert!(
+        structured
+            .pointer("/result/data/raw")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|raw| raw.contains("acme")),
+        "{structured}"
+    );
+    assert_eq!(
+        structured.pointer("/result/meta/logs/0").and_then(serde_json::Value::as_str),
+        Some("looking up cust_42"),
+        "{structured}"
+    );
+    assert_eq!(
+        structured.pointer("/result/meta/toolCalls/0/tool").and_then(serde_json::Value::as_str),
+        Some("crm.find_customer"),
+        "{structured}"
+    );
+
+    downstream_arion.shutdown();
+    upstream_arion.shutdown();
+    std::fs::remove_file(downstream_config).unwrap();
+    std::fs::remove_file(upstream_config).unwrap();
+}
+
+async fn start_upstream_code_mock() -> MockMcpServer {
+    let mock = MockMcpServer::start().await.unwrap_or_else(|error| panic!("Failed to start mock MCP server: {error}"));
+    let code_schema = json!({
+        "type": "object",
+        "properties": { "code": { "type": "string" } },
+        "required": ["code"]
+    });
+    for (name, description) in [
+        ("echo_code", "Execute JavaScript on Cloudflare"),
+        ("py_exec", "Execute Python on analytics"),
+        ("fail_undef", "Simulates an undefined variable upstream"),
+    ] {
+        mock.add_tool(McpTool {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            input_schema: code_schema.clone(),
+            output_schema: None,
+        })
+        .await;
+    }
+    mock
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_codemode_upstream_code_dialects() {
+    let mut mock = start_upstream_code_mock().await;
+    let config_path = McpGatewayHttpConfigBuilder::new(
+        McpGatewayBuilder::new(SERVER_NAME, SERVER_VERSION)
+            .dynamic_server(DynamicMcpServerBuilder::new("up", "Mixed upstream server.", "mock_mcp", "/mcp").eager_tools())
+            .tool(
+                McpToolBuilder::new("static_py", "py_exec", "Static Python execution tool")
+                    .input_schema(inline_string_data_source(
+                        r#"{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"#,
+                    ))
+                    .mcp_server_backend(McpServerBackendBuilder::new("mock_mcp", "/mcp"))
+                    .upstream_code(UpstreamCodeBuilder::new(upstream_code::Language::Python)),
+            )
+            .code_mode(McpCodeModeBuilder::new()),
+    )
+    .build_bootstrap([ClusterBuilder::new("mock_mcp").endpoint(EndpointBuilder::from_socket_addr(mock.addr()))])
+    .build_to_temp()
+    .unwrap_or_else(|error| panic!("Failed to build config: {error}"));
+    let arion = ArionInstance::spawn_auto_port(&config_path, "http", SpawnOptions::default())
+        .await
+        .unwrap_or_else(|error| panic!("Failed to spawn Arion: {error}"));
+    let listener_addr = arion.listener_addr().unwrap_or_else(|| panic!("Arion did not report its listener address"));
+    let mut client = McpTestClient::new(listener_addr);
+    client.initialize().await.unwrap_or_else(|error| panic!("Failed to initialize MCP client: {error}"));
+
+    let script = r#"
+        const listed = await catalog.tools.list({ namespace: "up" });
+        const described = await catalog.tools.describe({ namespace: "static_py", name: "py_exec" });
+        const js = await tools["up.echo_code"]({
+          code: upstream.code(async (args: { zone: string }) => args.zone, { zone: "a.com" }),
+        });
+        const py = await tools["up.py_exec"]({
+          code: upstream.code(upstream.raw`
+            pattern = r"^/blog/\d+"
+            return args["days"]
+          `, { days: 7 }),
+        });
+        const staticWrongLang = await tools["static_py.py_exec"]({
+          code: upstream.code(async () => 1),
+        });
+        const plain = await tools["up.mock_echo"]({ message: "hi" });
+        const err = await tools["up.fail_undef"]({
+          code: upstream.code(async () => 1),
+        });
+        return { count: listed.data.total, described: described.data, js, py, staticWrongLang, plain, err };
+    "#;
+    let result = client
+        .call_tool("execute", json!({ "code": script }))
+        .await
+        .unwrap_or_else(|error| panic!("Failed to execute dialects script: {error}"));
+    let structured = result.structured_content.unwrap_or_else(|| panic!("execute returned no structured content"));
+    assert_eq!(structured.pointer("/status").and_then(serde_json::Value::as_str), Some("completed"), "{structured}");
+    assert_eq!(structured.pointer("/result/count").and_then(serde_json::Value::as_u64), Some(5));
+    assert_eq!(
+        structured.pointer("/result/described/upstreamCode/language").and_then(serde_json::Value::as_str),
+        Some("python")
+    );
+    assert!(
+        structured.pointer("/result/described/inputSchema/properties/code").is_some(),
+        "static MCP tool input_schema must be preserved: {structured}"
+    );
+    assert_eq!(structured.pointer("/result/staticWrongLang/ok").and_then(serde_json::Value::as_bool), Some(false));
+    assert_eq!(
+        structured.pointer("/result/staticWrongLang/error/code").and_then(serde_json::Value::as_str),
+        Some("invalid_input")
+    );
+    let js_received = structured
+        .pointer("/result/js/data/received")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("missing js received code: {structured}"));
+    assert!(js_received.starts_with("async () => { return await (async (args"), "{js_received}");
+    assert!(js_received.ends_with(r#"({"zone":"a.com"}); }"#), "{js_received}");
+    let py_received = structured
+        .pointer("/result/py/data/received")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("missing py received code: {structured}"));
+    assert_eq!(py_received, "args = {\"days\": 7}\npattern = r\"^/blog/\\d+\"\nreturn args[\"days\"]");
+    assert_eq!(structured.pointer("/result/plain/data").and_then(serde_json::Value::as_str), Some("Echo: hi"));
+    assert_eq!(structured.pointer("/result/err/ok").and_then(serde_json::Value::as_bool), Some(false));
+    assert!(
+        structured
+            .pointer("/result/err/error/message")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|message| message.contains("cannot access local script variables")),
+        "{structured}"
+    );
+    arion.shutdown();
+    mock.shutdown();
+    std::fs::remove_file(config_path).unwrap_or_else(|error| panic!("Failed to remove temporary config: {error}"));
 }

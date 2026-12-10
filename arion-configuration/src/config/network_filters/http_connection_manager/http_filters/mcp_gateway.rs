@@ -209,6 +209,73 @@ pub struct McpTool {
     pub embedding: EmbeddingVector,
     #[serde(default)]
     pub disclosure_mode: DisclosureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_code: Option<UpstreamCodeConfig>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamCodeLanguage {
+    Javascript,
+    Typescript,
+    Python,
+    Other,
+}
+
+impl UpstreamCodeLanguage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Javascript => "javascript",
+            Self::Typescript => "typescript",
+            Self::Python => "python",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamCodeShape {
+    #[default]
+    FunctionExpression,
+    FunctionBody,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamCodeResultFormat {
+    #[default]
+    Auto,
+    ArionExecute,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct UpstreamCodeConfig {
+    #[serde(default = "UpstreamCodeConfig::default_code_argument")]
+    pub code_argument: SmolStr,
+    pub language: UpstreamCodeLanguage,
+    #[serde(default)]
+    pub code_shape: UpstreamCodeShape,
+    #[serde(default)]
+    pub result_format: UpstreamCodeResultFormat,
+}
+
+impl UpstreamCodeConfig {
+    #[must_use]
+    pub fn default_code_argument() -> SmolStr {
+        SmolStr::new_inline("code")
+    }
+
+    #[must_use]
+    pub fn arion_execute() -> Self {
+        Self {
+            code_argument: Self::default_code_argument(),
+            language: UpstreamCodeLanguage::Typescript,
+            code_shape: UpstreamCodeShape::FunctionBody,
+            result_format: UpstreamCodeResultFormat::ArionExecute,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -371,12 +438,12 @@ mod envoy_conversions {
         McpGateway as ArionMcpGateway, OpenApiToolSource as ArionOpenApiToolSource, Permission as ArionPermission,
         QueryParam as ArionMcpQueryParams, RemoteEmbeddings as ArionRemoteEmbeddings, ServerInfo as ArionMcpServerInfo,
         TdsSpecifier as ArionTdsSpecifier, Tool as ArionTool, ToolRbac as ArionToolRbac, ToolSearch as ArionToolSearch,
-        Toolkit as ArionToolkit, ToolkitToolRef as ArionToolkitToolRef, mcp_gateway::Mode as ArionMcpGatewayMode,
-        mcp_server_backend::TransportUpstream as ArionTransportUpstream, permission,
-        rest_backend::Body as ArionRestBody, tool::UpstreamBackend as ArionUpstreamBackend,
-        tool_rbac::Action as ArionAction,
+        Toolkit as ArionToolkit, ToolkitToolRef as ArionToolkitToolRef, UpstreamCode as ArionUpstreamCode,
+        mcp_gateway::Mode as ArionMcpGatewayMode, mcp_server_backend::TransportUpstream as ArionTransportUpstream,
+        permission, rest_backend::Body as ArionRestBody, tool::UpstreamBackend as ArionUpstreamBackend,
+        tool_rbac::Action as ArionAction, upstream_code as arion_upstream_code,
     };
-    use tracing::{info, warn};
+    use tracing::info;
 
     fn intern_identifier(value: &str, field: &'static str) -> Result<InternedStr, GenericError> {
         value.try_to_interned_str().ok_or_else(|| {
@@ -590,6 +657,36 @@ mod envoy_conversions {
         }
     }
 
+    impl TryFrom<ArionUpstreamCode> for UpstreamCodeConfig {
+        type Error = GenericError;
+
+        fn try_from(arion: ArionUpstreamCode) -> Result<Self, Self::Error> {
+            let language = match arion.language() {
+                arion_upstream_code::Language::Unspecified => {
+                    return Err(GenericError::from_msg("UpstreamCode.language must be specified"));
+                },
+                arion_upstream_code::Language::Javascript => UpstreamCodeLanguage::Javascript,
+                arion_upstream_code::Language::Typescript => UpstreamCodeLanguage::Typescript,
+                arion_upstream_code::Language::Python => UpstreamCodeLanguage::Python,
+                arion_upstream_code::Language::Other => UpstreamCodeLanguage::Other,
+            };
+            let code_shape = match arion.code_shape() {
+                arion_upstream_code::CodeShape::FunctionExpression => UpstreamCodeShape::FunctionExpression,
+                arion_upstream_code::CodeShape::FunctionBody => UpstreamCodeShape::FunctionBody,
+            };
+            let result_format = match arion.result_format() {
+                arion_upstream_code::ResultFormat::Auto => UpstreamCodeResultFormat::Auto,
+                arion_upstream_code::ResultFormat::ArionExecute => UpstreamCodeResultFormat::ArionExecute,
+            };
+            let code_argument = if arion.code_argument.is_empty() {
+                Self::default_code_argument()
+            } else {
+                arion.code_argument.into()
+            };
+            Ok(Self { code_argument, language, code_shape, result_format })
+        }
+    }
+
     impl TryFrom<ArionDynamicMcpServer> for DynamicMcpServer {
         type Error = GenericError;
         fn try_from(arion: ArionDynamicMcpServer) -> Result<Self, Self::Error> {
@@ -690,10 +787,15 @@ mod envoy_conversions {
                 upstream_backend,
                 rbac,
                 embedding,
+                upstream_code,
                 ..
             } = arion;
             let description = required!(description).with_node("Tool.description")?;
             let backend = required!(upstream_backend)?.try_into()?;
+            let upstream_code = upstream_code.map(TryInto::try_into).transpose()?;
+            if upstream_code.is_some() && !matches!(backend, UpstreamBackend::McpServer { .. }) {
+                return Err(GenericError::from_msg("Tool.upstream_code is only supported with mcp_server_backend"));
+            }
 
             let validate_schema_fn = |schema, name| -> Result<Map<String, Value>, GenericError> {
                 if let Some(schema) = schema {
@@ -712,27 +814,8 @@ mod envoy_conversions {
                 }
             };
 
-            let input_schema = match backend {
-                UpstreamBackend::Rest { .. } => validate_schema_fn(input_schema, "input")?,
-                UpstreamBackend::McpServer { .. } => {
-                    // input_schema is ignored for MCP backends
-                    if input_schema.is_some() {
-                        warn!("input_schema is ignored for MCP backends");
-                    }
-                    Map::new()
-                },
-            };
-
-            let output_schema = match backend {
-                UpstreamBackend::Rest { .. } => validate_schema_fn(output_schema, "output")?,
-                UpstreamBackend::McpServer { .. } => {
-                    // output_schema is ignored for MCP backends
-                    if output_schema.is_some() {
-                        warn!("output_schema is ignored for MCP backends");
-                    }
-                    Map::new()
-                },
-            };
+            let input_schema = validate_schema_fn(input_schema, "input")?;
+            let output_schema = validate_schema_fn(output_schema, "output")?;
 
             let rbac = rbac.map(TryInto::try_into).transpose()?;
             Ok(McpTool {
@@ -745,6 +828,7 @@ mod envoy_conversions {
                 rbac,
                 embedding: EmbeddingVector(embedding),
                 disclosure_mode,
+                upstream_code,
             })
         }
     }

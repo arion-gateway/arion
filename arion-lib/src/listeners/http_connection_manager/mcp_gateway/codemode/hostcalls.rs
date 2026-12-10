@@ -18,8 +18,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use wasmtime::component::{HasSelf, Linker};
 
-use super::dispatcher::{CatalogRequest, DispatchDefect, error_envelope};
+use super::dispatcher::{CatalogRequest, DispatchDefect, ToolCall, error_envelope};
 use super::engine::ExecState;
+use super::upstream_code::UpstreamCodePayload;
 use crate::listeners::http_connection_manager::mcp_gateway::tools::ToolId;
 
 wasmtime::component::bindgen!({
@@ -65,6 +66,7 @@ pub(super) fn register(linker: &mut Linker<ExecState>) -> Result<(), wasmtime::E
 struct ToolCallRequest {
     qualified_name: String,
     arguments: Value,
+    upstream_code: Option<UpstreamCodePayload>,
 }
 
 impl arion::codemode::host::Host for ExecState {
@@ -94,7 +96,7 @@ impl arion::codemode::host::Host for ExecState {
             };
             let result = match kind.as_str() {
                 "tool_call" => match parse_tool_call(&payload) {
-                    Ok((tool, args)) => dispatcher.call_tool(id, tool, args, cancel).await,
+                    Ok(call) => dispatcher.call_tool(id, call, cancel).await,
                     Err(value) => Ok(value),
                 },
                 "catalog" => match serde_json::from_str::<CatalogRequest>(&payload) {
@@ -115,13 +117,13 @@ impl arion::codemode::host::Host for ExecState {
 
 /// Splits a `tool_call` payload into its dispatchable parts; the error side is
 /// the branchable value to complete the call with instead of dispatching.
-fn parse_tool_call(payload: &str) -> Result<(ToolId, Value), Value> {
+fn parse_tool_call(payload: &str) -> Result<ToolCall, Value> {
     let request: ToolCallRequest = match serde_json::from_str(payload) {
         Ok(request) => request,
         Err(error) => return Err(invalid_input(&format!("invalid tool call: {error}"))),
     };
     match ToolId::parse_qualified(&request.qualified_name) {
-        Some(id) => Ok((id, request.arguments)),
+        Some(id) => Ok(ToolCall { id, args: request.arguments, upstream_code: request.upstream_code }),
         None => {
             Err(error_envelope("tool_not_found", &format!("Tool '{}' was not found", request.qualified_name), false))
         },

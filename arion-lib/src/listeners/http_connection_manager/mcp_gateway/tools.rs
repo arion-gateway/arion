@@ -33,7 +33,9 @@ mod tests;
 
 pub use dynamic::DynamicMcpServerEntry;
 pub(crate) use entry::catalog_page;
-pub use entry::{CatalogPage, CompactToolDefinition, NamespaceSummary, ToolDefinition, ToolEntry, ToolSource};
+pub use entry::{
+    CatalogPage, CompactToolDefinition, NamespaceSummary, ToolDefinition, ToolEntry, ToolSource, UpstreamCodeToolRef,
+};
 pub use errors::{CallToolError, ToolBuilderError};
 #[cfg(test)]
 pub(crate) use invoke::TestCallContext;
@@ -66,6 +68,7 @@ use crate::listeners::http_connection_manager::{RequestCtx, mcp_gateway::embeddi
 
 const MAX_MCP_TOOL_NAME_BYTES: usize = 128;
 pub const TOOL_SEARCH_TOOL_NAME: &str = "tool_search";
+pub const ARION_CODEMODE_META_KEY: &str = "arion/codeMode";
 #[cfg(any(test, feature = "codemode"))]
 pub const CODEMODE_EXECUTE_TOOL_NAME: &str = "execute";
 
@@ -337,12 +340,27 @@ impl ToolsRegistry {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<CatalogPage<NamespaceSummary>, CallToolError> {
-        let mut counts = BTreeMap::<SmolStr, usize>::new();
+        let mut by_ns = BTreeMap::<SmolStr, (usize, Vec<UpstreamCodeToolRef>)>::new();
         for entry in self.permitted_snapshot(req_ext) {
-            *counts.entry(entry.id.namespace.clone()).or_default() += 1;
+            let (count, code_tools) = by_ns.entry(entry.id.namespace.clone()).or_default();
+            *count += 1;
+            if let Some(uc) = &entry.upstream_code {
+                code_tools.push(UpstreamCodeToolRef { name: entry.id.name.clone(), language: uc.language });
+            }
         }
-        let items =
-            counts.into_iter().map(|(namespace, tool_count)| NamespaceSummary { namespace, tool_count }).collect();
+        let dynamic_servers = self.dynamic_mcp_servers.pin();
+        let items = by_ns
+            .into_iter()
+            .map(|(namespace, (tool_count, mut upstream_code_tools))| {
+                upstream_code_tools.sort_by(|left, right| left.name.cmp(&right.name));
+                let description = dynamic_servers
+                    .get(namespace.as_str())
+                    .map(|server| &server.conf.description)
+                    .filter(|desc| !desc.is_empty())
+                    .cloned();
+                NamespaceSummary { namespace, tool_count, description, upstream_code_tools }
+            })
+            .collect();
         catalog_page(items, limit, offset)
     }
 
@@ -385,5 +403,10 @@ impl ToolsRegistry {
 
     pub fn has_progressive_tools(&self, req_ext: &http::Extensions) -> bool {
         self.permitted_snapshot(req_ext).iter().any(|entry| entry.disclosure_mode == DisclosureMode::Progressive)
+    }
+
+    #[cfg(feature = "codemode")]
+    pub fn has_mcp_tools(&self, req_ext: &http::Extensions) -> bool {
+        self.permitted_snapshot(req_ext).iter().any(|entry| entry.is_mcp_server())
     }
 }

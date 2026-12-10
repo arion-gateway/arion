@@ -516,6 +516,7 @@ mod tests {
             rbac: None,
             embedding: Vec::new(),
             disclosure_mode: 0,
+            upstream_code: None,
         }
     }
 

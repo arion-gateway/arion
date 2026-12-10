@@ -20,11 +20,13 @@ mod error;
 mod hostcalls;
 mod toolkits;
 mod ts_strip;
+mod upstream_code;
 
 pub use error::CodeModeError;
 pub use toolkits::ToolkitRegistry;
 
 use std::{
+    fmt::Write as _,
     sync::{Arc as StdArc, LazyLock},
     time::Duration,
 };
@@ -38,8 +40,8 @@ use dispatcher::{CodeModeToolDispatcher, ToolCallRecord, ToolDispatcher};
 use engine::{CodeModeEngine, CodeModeLimits, ExecOutcome, ExecuteRequest};
 
 use super::tools::{
-    CODEMODE_EXECUTE_TOOL_NAME, CallToolError, NamespaceSummary, ToolBuilderError, ToolCallContext, ToolsRegistry,
-    serialized_json_size,
+    ARION_CODEMODE_META_KEY, CODEMODE_EXECUTE_TOOL_NAME, CallToolError, NamespaceSummary, ToolBuilderError,
+    ToolCallContext, ToolsRegistry, serialized_json_size,
 };
 use crate::listeners::http_connection_manager::RequestCtx;
 
@@ -52,6 +54,7 @@ const TOOLKIT_RETRIEVAL: &str = "\nRetrieve a toolkit with catalog.toolkits.get(
 const NAMESPACE_HEADER: &str = "\nAvailable tool namespaces:\n";
 const NAMESPACE_MORE: &str = "More namespaces are available through catalog.namespaces.list().\n";
 const EXECUTE_GUIDANCE: &str = "\nTo programmatically discover tools and toolkits, use:\n- catalog.namespaces.list({limit?, offset?})\n- catalog.tools.search({query, namespace?, limit?})\n- catalog.tools.list({namespace, limit?, offset?})\n- catalog.tools.describe({namespace, name})\n- catalog.toolkits.list({limit?, offset?})\n- catalog.toolkits.get({name})\n\nInvoke only exact qualified names, preferably with tools[\"namespace.name\"](arguments).\n\nCalls return {ok:true,data,...} or {ok:false,error,...}. Branch on ok, use Promise.all for independent calls, and explicitly return the final value.";
+const UPSTREAM_CODE_GUIDANCE: &str = "\n\nFor upstream MCP tools that execute source code (isolated from this script's variables):\n- JS/TS: tools[\"ns.tool\"]({ code: upstream.code(async (args) => { ... }, { key: val }) })\n- Python/other: tools[\"ns.tool\"]({ code: upstream.code(upstream.raw`...`, { key: val }) })";
 const MAX_EXECUTE_DESCRIPTION_BYTES: usize = 4 * 1024;
 
 static EXECUTE_INPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
@@ -69,16 +72,38 @@ static EXECUTE_INPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
 static EXECUTE_INPUT_VALIDATOR: LazyLock<Result<jsonschema::Validator, String>> =
     LazyLock::new(|| jsonschema::Validator::new(&EXECUTE_INPUT_SCHEMA).map_err(|error| error.to_string()));
 
+fn format_namespace_entry(namespace: &NamespaceSummary) -> String {
+    let mut entry = format!("- {}", namespace.namespace);
+    if let Some(description) = &namespace.description {
+        let _ = write!(entry, " — {description}");
+    }
+    if !namespace.upstream_code_tools.is_empty() {
+        let tools = namespace
+            .upstream_code_tools
+            .iter()
+            .map(|t| format!("{} ({})", t.name, t.language.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(entry, " [upstream code: {tools}]");
+    }
+    entry.push('\n');
+    entry
+}
+
 fn execute_description(
     toolkits: &[toolkits::ToolkitSummary],
     namespaces: &[NamespaceSummary],
     more_namespaces: bool,
+    include_upstream_code_guidance: bool,
 ) -> String {
+    let guidance_len =
+        EXECUTE_GUIDANCE.len() + if include_upstream_code_guidance { UPSTREAM_CODE_GUIDANCE.len() } else { 0 };
+
     let mut description = String::from(EXECUTE_OPENING);
     if !toolkits.is_empty() {
         description.push_str(TOOLKIT_INTRO);
         let namespace_reserve = if namespaces.is_empty() { 0 } else { NAMESPACE_HEADER.len() + NAMESPACE_MORE.len() };
-        let reserved = TOOLKIT_MORE.len() + TOOLKIT_RETRIEVAL.len() + namespace_reserve + EXECUTE_GUIDANCE.len();
+        let reserved = TOOLKIT_MORE.len() + TOOLKIT_RETRIEVAL.len() + namespace_reserve + guidance_len;
         let mut omitted = false;
         for toolkit in toolkits {
             let entry = format!("- {} — {}\n", toolkit.name, toolkit.description);
@@ -96,10 +121,10 @@ fn execute_description(
 
     if !namespaces.is_empty() {
         description.push_str(NAMESPACE_HEADER);
-        let reserved = NAMESPACE_MORE.len() + EXECUTE_GUIDANCE.len();
+        let reserved = NAMESPACE_MORE.len() + guidance_len;
         let mut omitted = more_namespaces;
         for namespace in namespaces {
-            let entry = format!("- {}\n", namespace.namespace);
+            let entry = format_namespace_entry(namespace);
             if description.len() + entry.len() + reserved > MAX_EXECUTE_DESCRIPTION_BYTES {
                 omitted = true;
                 break;
@@ -111,6 +136,9 @@ fn execute_description(
         }
     }
     description.push_str(EXECUTE_GUIDANCE);
+    if include_upstream_code_guidance {
+        description.push_str(UPSTREAM_CODE_GUIDANCE);
+    }
     debug_assert!(description.len() <= MAX_EXECUTE_DESCRIPTION_BYTES);
     description
 }
@@ -180,10 +208,16 @@ impl CodeMode {
         tools.ensure_tools_current(req_ctx).await?;
         let toolkits = self.toolkits.visible_summaries(tools, req_ext);
         let namespaces = tools.catalog_namespaces(req_ext, Some(100), Some(0))?;
-        let description = execute_description(&toolkits, &namespaces.items, namespaces.has_more);
+        let description =
+            execute_description(&toolkits, &namespaces.items, namespaces.has_more, tools.has_mcp_tools(req_ext));
         let Value::Object(input_schema) = &*EXECUTE_INPUT_SCHEMA else { unreachable!() };
+        let execute_tool = Tool::new(CODEMODE_EXECUTE_TOOL_NAME, description, StdArc::new(input_schema.clone()))
+            .with_meta(model::MetaObject(serde_json::Map::from_iter([(
+                ARION_CODEMODE_META_KEY.to_owned(),
+                Value::Bool(true),
+            )])));
         Ok(model::ListToolsResult {
-            tools: vec![Tool::new(CODEMODE_EXECUTE_TOOL_NAME, description, StdArc::new(input_schema.clone()))],
+            tools: vec![execute_tool],
             next_cursor: None,
             meta: None,
             ttl_ms: None,

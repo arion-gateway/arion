@@ -21,8 +21,8 @@ use arion_data_plane_api::envoy_data_plane_api::{
     arion::extensions::filters::http::mcp::mcp_gateway::v3::{
         CodeMode, DisclosureMode, DynamicMcpServer, HttpUpstreamPolicy, JwtClaimMatcher, JwtHeaderMatcher, McpGateway,
         McpServerBackend, OpenApiToolSource, Permission, QueryParam, RemoteEmbeddings, RestBackend, ServerInfo,
-        TdsSpecifier, Tool, ToolRbac, ToolSearch, Toolkit, ToolkitToolRef, ToolsMode, mcp_gateway, mcp_server_backend,
-        permission::PermissionType, rest_backend, tool, tool_rbac,
+        TdsSpecifier, Tool, ToolRbac, ToolSearch, Toolkit, ToolkitToolRef, ToolsMode, UpstreamCode, mcp_gateway,
+        mcp_server_backend, permission::PermissionType, rest_backend, tool, tool_rbac, upstream_code,
     },
     envoy::{
         config::core::v3::{DataSource, data_source::Specifier},
@@ -240,6 +240,12 @@ impl McpToolBuilder {
     }
 
     #[must_use]
+    pub fn upstream_code(mut self, code: impl Into<UpstreamCode>) -> Self {
+        self.proto.upstream_code = Some(code.into());
+        self
+    }
+
+    #[must_use]
     pub fn with_proto<F: FnOnce(&mut Tool)>(mut self, f: F) -> Self {
         f(&mut self.proto);
         self
@@ -332,6 +338,29 @@ impl McpRestBackendBuilder {
 
 impl From<McpRestBackendBuilder> for RestBackend {
     fn from(builder: McpRestBackendBuilder) -> Self {
+        builder.build()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpstreamCodeBuilder {
+    proto: UpstreamCode,
+}
+
+impl UpstreamCodeBuilder {
+    #[must_use]
+    pub fn new(language: upstream_code::Language) -> Self {
+        Self { proto: UpstreamCode { language: language.into(), ..Default::default() } }
+    }
+
+    #[must_use]
+    pub fn build(self) -> UpstreamCode {
+        self.proto
+    }
+}
+
+impl From<UpstreamCodeBuilder> for UpstreamCode {
+    fn from(builder: UpstreamCodeBuilder) -> Self {
         builder.build()
     }
 }

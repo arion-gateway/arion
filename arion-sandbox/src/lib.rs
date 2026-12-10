@@ -147,6 +147,49 @@ const SDK_SOURCE: &str = r#"
     );
   };
 
+  const codePayloads = new WeakMap();
+  const invalidInput = (message) => ({
+    ok: false,
+    error: { code: "invalid_input", message, retryable: false }
+  });
+  const dedent = (text) => {
+    const lines = text.replace(/^\r?\n/, "").replace(/\r?\n[ \t]*$/, "").split(/\r?\n/);
+    const indent = Math.min(...lines.filter((line) => line.trim()).map((line) => line.match(/^[ \t]*/)[0].length));
+    return lines.map((line) => (line.trim() ? line.slice(indent) : "")).join("\n");
+  };
+
+  const upstream = Object.freeze({
+    code: Object.freeze((source, args) => {
+      let kind, text;
+      if (typeof source === "function") {
+        kind = "function";
+        text = Function.prototype.toString.call(source);
+      } else if (typeof source === "string") {
+        kind = "source";
+        text = source;
+      } else {
+        throw new Error("upstream.code(source, args?) expects a function or string");
+      }
+      if (typeof args === "function") {
+        throw new Error("upstream.code args must be JSON-serializable, not a function");
+      }
+      const token = Object.freeze({});
+      codePayloads.set(token, { kind, source: text, args });
+      return token;
+    }),
+    raw: Object.freeze((strings, ...values) => {
+      if (!Array.isArray(strings) || !Array.isArray(strings.raw)) {
+        throw new Error("upstream.raw must be used as a template tag: upstream.raw`...`");
+      }
+      if (values.length > 0) {
+        throw new Error(
+          "Do not interpolate ${...} in upstream.raw; pass values via upstream.code(upstream.raw`...`, args)"
+        );
+      }
+      return dedent(strings.raw[0].replace(/\\(`|\$\{)/g, "$1"));
+    })
+  });
+
   const callable = (path) => {
     const target = function () {};
     return new Proxy(target, {
@@ -157,10 +200,28 @@ const SDK_SOURCE: &str = r#"
       },
       apply(_target, _this, args) {
         const qualifiedName = path.join(".");
-        return submit("tool_call", {
-          qualifiedName,
-          arguments: args.length === 0 ? {} : args[0]
-        });
+        const rawArgs = args.length === 0 ? {} : args[0];
+        if (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+          return submit("tool_call", { qualifiedName, arguments: rawArgs });
+        }
+        const cleaned = {};
+        let upstreamCode;
+        for (const [key, value] of Object.entries(rawArgs)) {
+          const payload = value && typeof value === "object" ? codePayloads.get(value) : undefined;
+          if (payload !== undefined) {
+            if (upstreamCode !== undefined) {
+              return Promise.resolve(invalidInput("only one upstream.code(...) argument may be passed per tool call"));
+            }
+            upstreamCode = { argument: key, ...payload };
+          } else if (typeof value === "function") {
+            return Promise.resolve(
+              invalidInput(`argument "${key}" is a function; wrap remote code in upstream.code(fn, args?)`)
+            );
+          } else {
+            cleaned[key] = value;
+          }
+        }
+        return submit("tool_call", { qualifiedName, arguments: cleaned, upstreamCode });
       },
       ownKeys: enumerationError,
       set() { throw new Error("tools is read-only"); },
@@ -201,6 +262,7 @@ const SDK_SOURCE: &str = r#"
   Object.defineProperties(globalThis, {
     tools: { value: callable([]), writable: false, configurable: false, enumerable: true },
     catalog: { value: catalog, writable: false, configurable: false, enumerable: true },
+    upstream: { value: upstream, writable: false, configurable: false, enumerable: true },
     console: { value: console, writable: false, configurable: false, enumerable: true }
   });
 

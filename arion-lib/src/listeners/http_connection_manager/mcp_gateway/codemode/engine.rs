@@ -513,7 +513,7 @@ impl Drop for ActiveExecution {
 
 #[cfg(test)]
 mod tests {
-    use super::super::dispatcher::{CatalogRequest, DispatchDefect};
+    use super::super::dispatcher::{CatalogRequest, DispatchDefect, ToolCall};
     use super::*;
     use futures::FutureExt;
 
@@ -523,8 +523,7 @@ mod tests {
         fn call_tool(
             self: StdArc<Self>,
             _seq: u64,
-            _id: crate::listeners::http_connection_manager::mcp_gateway::tools::ToolId,
-            _args: Value,
+            _call: ToolCall,
             _cancel: CancellationToken,
         ) -> futures::future::BoxFuture<'static, Result<Value, DispatchDefect>> {
             async { Err(DispatchDefect::InvalidResponse) }.boxed()
@@ -545,12 +544,16 @@ mod tests {
         fn call_tool(
             self: StdArc<Self>,
             _seq: u64,
-            id: crate::listeners::http_connection_manager::mcp_gateway::tools::ToolId,
-            args: Value,
+            call: ToolCall,
             _cancel: CancellationToken,
         ) -> futures::future::BoxFuture<'static, Result<Value, DispatchDefect>> {
-            async move { Ok(serde_json::json!({ "ok": true, "data": { "tool": id.qualified_name(), "args": args } })) }
-                .boxed()
+            async move {
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "data": { "tool": call.id.qualified_name(), "args": call.args, "upstreamCode": call.upstream_code }
+                }))
+            }
+            .boxed()
         }
 
         fn catalog(
@@ -575,8 +578,7 @@ mod tests {
         fn call_tool(
             self: StdArc<Self>,
             _seq: u64,
-            _id: crate::listeners::http_connection_manager::mcp_gateway::tools::ToolId,
-            _args: Value,
+            _call: ToolCall,
             _cancel: CancellationToken,
         ) -> futures::future::BoxFuture<'static, Result<Value, DispatchDefect>> {
             async { Ok(serde_json::json!({ "ok": true, "data": "x".repeat(2048) })) }.boxed()
@@ -666,11 +668,10 @@ mod tests {
         fn call_tool(
             self: StdArc<Self>,
             _seq: u64,
-            id: crate::listeners::http_connection_manager::mcp_gateway::tools::ToolId,
-            _args: Value,
+            call: ToolCall,
             cancel: CancellationToken,
         ) -> futures::future::BoxFuture<'static, Result<Value, DispatchDefect>> {
-            let qualified = id.qualified_name();
+            let qualified = call.id.qualified_name();
             let delay = match qualified.split_once('.').map(|(namespace, _)| namespace) {
                 Some("bad") => None,
                 Some("fast") => Some(Duration::from_millis(100)),
@@ -1015,5 +1016,61 @@ mod tests {
         assert!(matches!(outcome.result, Err(CodeModeError::Timeout)), "{outcome:?}");
         gauge.settle().await;
         assert_eq!(gauge.completed.load(std::sync::atomic::Ordering::SeqCst), 0, "aborted call ran to completion");
+    }
+
+    #[tokio::test]
+    async fn upstream_code_strips_types_captures_function_source_and_raw_escapes() {
+        let engine = CodeModeEngine::try_new(CodeModeLimits::default()).expect("codemode engine");
+        let source = r#"
+            const jsCall = await tools["cf.execute"]({
+              code: upstream.code(async (args: { account: string }): Promise<string> => {
+                const path: string = `/accounts/${args.account}/zones`;
+                return path;
+              }, { account: "acc_1" }),
+              extra: true,
+            });
+            const pyCall = await tools["analytics.execute"]({
+              code: upstream.code(upstream.raw`
+                pattern = r"^/blog/\d+"
+                md = "\`code\` \${literal}"
+                return args["days"]
+              `, { days: 7 }),
+            });
+            const bareFn = await tools["cf.execute"]({ code: async () => 1 });
+            let rawInterpError = null;
+            try {
+              const days = 7;
+              upstream.raw`return ${days}`;
+            } catch (err) {
+              rawInterpError = String(err);
+            }
+            return { jsCall, pyCall, bareFn, rawInterpError };
+        "#;
+
+        let outcome = engine.execute(ExecuteRequest::new(source), StdArc::new(SdkDispatcher)).await;
+        let result = outcome.result.expect("upstream SDK script should succeed");
+
+        let js = &result["jsCall"]["data"];
+        assert_eq!(js["tool"], "cf.execute");
+        assert_eq!(js["args"], serde_json::json!({ "extra": true }));
+        assert_eq!(js["upstreamCode"]["argument"], "code");
+        assert_eq!(js["upstreamCode"]["kind"], "function");
+        assert_eq!(js["upstreamCode"]["args"], serde_json::json!({ "account": "acc_1" }));
+        let fn_src = js["upstreamCode"]["source"].as_str().expect("function source");
+        assert!(fn_src.starts_with("async (args"), "{fn_src}");
+        assert!(!fn_src.contains("Promise<string>"), "types must be stripped: {fn_src}");
+
+        let py = &result["pyCall"]["data"];
+        assert_eq!(py["upstreamCode"]["kind"], "source");
+        assert_eq!(py["upstreamCode"]["args"], serde_json::json!({ "days": 7 }));
+        assert_eq!(
+            py["upstreamCode"]["source"],
+            "pattern = r\"^/blog/\\d+\"\nmd = \"`code` ${literal}\"\nreturn args[\"days\"]"
+        );
+
+        assert_eq!(result["bareFn"]["ok"], false);
+        assert_eq!(result["bareFn"]["error"]["code"], "invalid_input");
+        assert!(result["bareFn"]["error"]["message"].as_str().unwrap().contains("upstream.code"));
+        assert!(result["rawInterpError"].as_str().unwrap().contains("Do not interpolate"));
     }
 }

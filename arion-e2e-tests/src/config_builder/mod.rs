@@ -57,9 +57,9 @@ pub use mcp_gateway::{
     MCP_DYNAMIC_SERVER_TYPE_URL, MCP_GATEWAY_FILTER_NAME, MCP_GATEWAY_TYPE_URL, MCP_OPEN_API_SOURCE_TYPE_URL,
     MCP_TOOL_TYPE_URL, MCP_TOOLKIT_TYPE_URL, McpCodeModeBuilder, McpGatewayBuilder, McpGatewayHttpConfigBuilder,
     McpOpenApiToolSourceBuilder, McpRestBackendBuilder, McpServerBackendBuilder, McpToolBuilder, McpToolRbacBuilder,
-    McpToolSearchBuilder, McpToolkitBuilder, McpTransport, dynamic_mcp_server_xds_resource, inline_string_data_source,
-    mcp_gateway_any, mcp_gateway_http_filter, mcp_gateway_route_config, mcp_open_api_source_xds_resource,
-    mcp_resource_id, mcp_tool_xds_resource, mcp_toolkit_xds_resource,
+    McpToolSearchBuilder, McpToolkitBuilder, McpTransport, UpstreamCodeBuilder, dynamic_mcp_server_xds_resource,
+    inline_string_data_source, mcp_gateway_any, mcp_gateway_http_filter, mcp_gateway_route_config,
+    mcp_open_api_source_xds_resource, mcp_resource_id, mcp_tool_xds_resource, mcp_toolkit_xds_resource,
 };
 pub use network_global_rate_limit::{NetworkGlobalRateLimit, NetworkGlobalRateLimitBuilder};
 pub use oauth2::OAuth2Builder;

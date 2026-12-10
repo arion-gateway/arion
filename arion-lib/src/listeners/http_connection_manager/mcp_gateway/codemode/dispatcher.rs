@@ -15,6 +15,7 @@
 use std::sync::{Arc as StdArc, Mutex, atomic::Ordering};
 use std::time::Instant;
 
+use arion_configuration::config::network_filters::http_connection_manager::http_filters::mcp_gateway::UpstreamCodeResultFormat;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -24,7 +25,10 @@ use smol_str::SmolStr;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use super::toolkits::ToolkitRegistry;
+use super::{
+    toolkits::ToolkitRegistry,
+    upstream_code::{self, UpstreamCodePayload},
+};
 use crate::listeners::http_connection_manager::{
     RequestCtx,
     mcp_gateway::{
@@ -33,6 +37,13 @@ use crate::listeners::http_connection_manager::{
     },
 };
 
+/// One sandboxed tool invocation request.
+pub struct ToolCall {
+    pub id: ToolId,
+    pub args: Value,
+    pub upstream_code: Option<UpstreamCodePayload>,
+}
+
 /// Dispatches sandboxed tool and catalog calls into the gateway.
 pub trait ToolDispatcher: Send + Sync + 'static {
     /// `seq` is the execution-wide submission sequence number; records sort by
@@ -40,8 +51,7 @@ pub trait ToolDispatcher: Send + Sync + 'static {
     fn call_tool(
         self: StdArc<Self>,
         seq: u64,
-        id: ToolId,
-        args: Value,
+        call: ToolCall,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<Value, DispatchDefect>>;
 
@@ -140,22 +150,40 @@ impl ToolDispatcher for CodeModeToolDispatcher {
     fn call_tool(
         self: StdArc<Self>,
         seq: u64,
-        id: ToolId,
-        args: Value,
+        call: ToolCall,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<Value, DispatchDefect>> {
         async move {
+            let ToolCall { id, args, upstream_code } = call;
+            let used_upstream_code = upstream_code.is_some();
             self.session.last_activity.store(Instant::now(), Ordering::Relaxed);
             let started = Instant::now();
-            let call = self.tools.invoke_tool(self.call_context(), &id, args);
-            let result = tokio::select! {
-                () = cancel.cancelled() => return Err(DispatchDefect::Cancelled),
-                result = call => result,
+            let entry = self.tools.get_tool(&id).filter(|e| e.is_permitted(&self.request_extensions));
+            let prepared = match (upstream_code, entry.as_deref()) {
+                (Some(payload), Some(entry)) => upstream_code::prepare_arguments(entry, args, payload)
+                    .map_err(|message| error_envelope("invalid_input", &message, false)),
+                _ => Ok(args), // missing or denied: invoke_tool reports it
             };
-
-            let envelope = match result {
-                Ok(result) => tool_result_envelope(result),
-                Err(error) => tool_error_envelope(&error),
+            let result_format = entry
+                .as_deref()
+                .and_then(|e| e.upstream_code.as_ref())
+                .map(|config| config.result_format)
+                .or_else(|| used_upstream_code.then_some(UpstreamCodeResultFormat::Auto));
+            let envelope = match prepared {
+                Err(envelope) => envelope,
+                Ok(args) => {
+                    let result = tokio::select! {
+                        () = cancel.cancelled() => return Err(DispatchDefect::Cancelled),
+                        result = self.tools.invoke_tool(self.call_context(), &id, args) => result,
+                    };
+                    match result {
+                        Ok(result) => match result_format {
+                            Some(format) => upstream_code::project_result(result, format),
+                            None => tool_result_envelope(result),
+                        },
+                        Err(error) => tool_error_envelope(&error),
+                    }
+                },
             };
             self.record_tool_call(seq, &id, &envelope, started);
             Ok(envelope)
@@ -224,7 +252,7 @@ fn to_value<T: serde::Serialize>(value: T) -> Result<Value, CallToolError> {
 }
 
 /// The branchable `{ok, ...}` value a guest tool call resolves with.
-fn tool_result_envelope(result: CallToolResult) -> Value {
+pub(super) fn tool_result_envelope(result: CallToolResult) -> Value {
     if result.is_error == Some(true) {
         let error = result.structured_content.and_then(|value| value.get("error").cloned()).unwrap_or_else(|| {
             json!({
@@ -279,7 +307,7 @@ pub(super) fn error_envelope(code: &str, message: &str, retryable: bool) -> Valu
     })
 }
 
-fn joined_text(content: &[ContentBlock]) -> Option<String> {
+pub(super) fn joined_text(content: &[ContentBlock]) -> Option<String> {
     let text = content
         .iter()
         .filter_map(|content| match content {
@@ -323,6 +351,7 @@ mod tests {
             rbac,
             embedding: EmbeddingVector::default(),
             disclosure_mode: DisclosureMode::Eager,
+            upstream_code: None,
         }
     }
 
@@ -367,7 +396,11 @@ mod tests {
         let dispatcher = dispatcher_with(tools, empty_toolkits());
 
         let result = StdArc::clone(&dispatcher)
-            .call_tool(1, ToolId::new("test", "missing").unwrap(), json!({}), CancellationToken::new())
+            .call_tool(
+                1,
+                ToolCall { id: ToolId::new("test", "missing").unwrap(), args: json!({}), upstream_code: None },
+                CancellationToken::new(),
+            )
             .await
             .unwrap();
 
@@ -396,14 +429,12 @@ mod tests {
 
         let first = StdArc::clone(&dispatcher).call_tool(
             1,
-            ToolId::new("test", "first").unwrap(),
-            json!({}),
+            ToolCall { id: ToolId::new("test", "first").unwrap(), args: json!({}), upstream_code: None },
             CancellationToken::new(),
         );
         let second = StdArc::clone(&dispatcher).call_tool(
             2,
-            ToolId::new("test", "second").unwrap(),
-            json!({}),
+            ToolCall { id: ToolId::new("test", "second").unwrap(), args: json!({}), upstream_code: None },
             CancellationToken::new(),
         );
 

@@ -1175,6 +1175,7 @@ mod tests {
             rbac: None,
             embedding: EmbeddingVector::default(),
             disclosure_mode,
+            upstream_code: None,
         }
     }
 
