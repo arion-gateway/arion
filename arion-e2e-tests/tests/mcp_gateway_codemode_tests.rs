@@ -20,7 +20,7 @@
 use arion_data_plane_api::envoy_data_plane_api::arion::extensions::filters::http::mcp::mcp_gateway::v3::upstream_code;
 use arion_e2e_tests::config_builder::{
     ClusterBuilder, DynamicMcpServerBuilder, EndpointBuilder, McpCodeModeBuilder, McpGatewayBuilder,
-    McpGatewayHttpConfigBuilder, McpRestBackendBuilder, McpServerBackendBuilder, McpToolBuilder, McpToolkitBuilder,
+    McpGatewayHttpConfigBuilder, McpRestBackendBuilder, McpServerBackendBuilder, McpSkillBuilder, McpToolBuilder,
     UpstreamCodeBuilder, inline_string_data_source, mcp_resource_id,
 };
 use arion_e2e_tests::{
@@ -34,7 +34,14 @@ const SERVER_VERSION: &str = "1.0.0";
 
 #[tokio::test]
 #[ignore]
-async fn test_codemode_surface_and_toolkit_retrieval() {
+async fn test_codemode_surface_and_skill_retrieval() {
+    const SKILL_MD: &str = "\
+---
+name: open-customer-case
+description: Find a customer and open a linked support case.
+---
+Find the customer first, then open a case using the returned customer ID.";
+
     let gateway = McpGatewayBuilder::new(SERVER_NAME, SERVER_VERSION)
         .tool(
             McpToolBuilder::new("crm", "find_customer", "Find a customer by email or account ID")
@@ -46,17 +53,14 @@ async fn test_codemode_surface_and_toolkit_retrieval() {
                 .input_schema(inline_string_data_source(r#"{"type":"object","properties":{}}"#))
                 .rest_backend(McpRestBackendBuilder::new("support_cluster", "GET", "/case")),
         )
-        .code_mode(
-            McpCodeModeBuilder::new().toolkit(
-                McpToolkitBuilder::new(
-                    "open_customer_case",
-                    "Find a customer and open a linked support case.",
-                    "Find the customer first, then open a case using the returned customer ID.",
-                )
+        .skill(
+            McpSkillBuilder::new(inline_string_data_source(SKILL_MD))
+                .name("open-customer-case")
                 .tool("crm", "find_customer")
-                .tool("support", "create_case"),
-            ),
-        );
+                .tool("support", "create_case")
+                .file("references/guide.md", inline_string_data_source("# Guide\nVerify account status.")),
+        )
+        .code_mode(McpCodeModeBuilder::new());
     let bootstrap = McpGatewayHttpConfigBuilder::new(gateway).build_bootstrap([
         ClusterBuilder::new("crm_cluster").endpoint(EndpointBuilder::new("127.0.0.1", 1)),
         ClusterBuilder::new("support_cluster").endpoint(EndpointBuilder::new("127.0.0.1", 1)),
@@ -67,33 +71,55 @@ async fn test_codemode_surface_and_toolkit_retrieval() {
         .unwrap_or_else(|error| panic!("Failed to spawn Arion: {error}"));
     let listener_addr = arion.listener_addr().unwrap_or_else(|| panic!("Arion did not report its listener address"));
     let mut client = McpTestClient::new(listener_addr);
-    client.initialize().await.unwrap_or_else(|error| panic!("Failed to initialize MCP client: {error}"));
+    let init = client
+        .initialize_with_skills()
+        .await
+        .unwrap_or_else(|error| panic!("Failed to initialize MCP client: {error}"));
+    assert_eq!(
+        init.pointer("/capabilities/extensions/io.modelcontextprotocol~1skills/directoryRead"),
+        Some(&json!(true))
+    );
+
+    let listed_skills = client
+        .call_method("skills/list", json!({}))
+        .await
+        .unwrap_or_else(|error| panic!("skills/list failed: {error}"));
+    assert_eq!(
+        listed_skills.pointer("/skills/0/uri").and_then(serde_json::Value::as_str),
+        Some("skill://open-customer-case/SKILL.md")
+    );
+    let read_resource = client
+        .call_method("resources/read", json!({ "uri": "skill://open-customer-case/SKILL.md" }))
+        .await
+        .unwrap_or_else(|error| panic!("resources/read failed: {error}"));
+    let resource_text = read_resource
+        .pointer("/contents/0/text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("missing resource text"));
+    assert!(resource_text.contains("Find the customer first, then open a case using the returned customer ID."));
 
     let tools = client.list_tools().await.unwrap_or_else(|error| panic!("Failed to list tools: {error}"));
     assert_eq!(tools.tools.len(), 1);
     let execute_tool = tools.tools.first().unwrap_or_else(|| panic!("CodeMode did not expose the execute tool"));
     assert_eq!(execute_tool.name, "execute");
     let description = execute_tool.description.as_str();
-    assert!(description.contains("open_customer_case"), "toolkit missing from description: {description}");
+    assert!(description.contains("open-customer-case"), "skill missing from description: {description}");
     assert!(description.contains("- crm"), "crm namespace missing from description: {description}");
     assert!(description.contains("- support"), "support namespace missing from description: {description}");
 
     let result = client
-        .call_tool("execute", json!({ "code": "return await catalog.toolkits.get({name: 'open_customer_case'})" }))
+        .call_tool("execute", json!({ "code": "return await catalog.skills.read({name: 'open-customer-case'})" }))
         .await
-        .unwrap_or_else(|error| panic!("Failed to execute toolkit retrieval: {error}"));
+        .unwrap_or_else(|error| panic!("Failed to execute skill retrieval: {error}"));
     let structured = result.structured_content.unwrap_or_else(|| panic!("execute did not return structured content"));
     assert_eq!(structured.get("status").and_then(serde_json::Value::as_str), Some("completed"));
-    let toolkit = structured.pointer("/result/data").unwrap_or_else(|| panic!("execute did not return toolkit data"));
-    assert_eq!(toolkit.get("name").and_then(serde_json::Value::as_str), Some("open_customer_case"));
-    let content = toolkit
+    let skill = structured.pointer("/result/data").unwrap_or_else(|| panic!("execute did not return skill data"));
+    assert_eq!(skill.get("uri").and_then(serde_json::Value::as_str), Some("skill://open-customer-case/SKILL.md"));
+    let content = skill
         .get("content")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or_else(|| panic!("toolkit content was not a string"));
-    assert!(content.starts_with("Find the customer first, then open a case using the returned customer ID."));
-    assert!(content.contains("tools[\"crm.find_customer\"]"));
-    assert!(content.contains("tools[\"support.create_case\"]"));
-    assert!(content.contains("Input schema:"));
+        .unwrap_or_else(|| panic!("skill content was not a string"));
+    assert_eq!(content, SKILL_MD);
 
     arion.shutdown();
     std::fs::remove_file(config_path).unwrap_or_else(|error| panic!("Failed to remove temporary config: {error}"));
@@ -238,11 +264,11 @@ async fn test_codemode_search_describe_call_flow() {
     std::fs::remove_file(config_path).unwrap_or_else(|error| panic!("Failed to remove temporary config: {error}"));
 }
 
-async fn get_live_toolkit(client: &McpTestClient) -> serde_json::Value {
+async fn read_live_skill(client: &McpTestClient) -> serde_json::Value {
     let response = client
-        .call_tool("execute", json!({"code": "return await catalog.toolkits.get({name: 'live_workflow'})"}))
+        .call_tool("execute", json!({"code": "return await catalog.skills.read({name: 'live-workflow'})"}))
         .await
-        .unwrap_or_else(|error| panic!("Failed to query toolkit catalog: {error}"));
+        .unwrap_or_else(|error| panic!("Failed to query skill catalog: {error}"));
     let structured = response.structured_content.unwrap_or_else(|| panic!("execute returned no structured content"));
     assert_eq!(structured.get("status").and_then(serde_json::Value::as_str), Some("completed"));
     structured.get("result").cloned().unwrap_or_else(|| panic!("execute returned no catalog result"))
@@ -250,7 +276,7 @@ async fn get_live_toolkit(client: &McpTestClient) -> serde_json::Value {
 
 #[tokio::test]
 #[ignore]
-async fn test_codemode_xds_toolkit_add_update_reject_and_remove() {
+async fn test_codemode_xds_skill_add_update_reject_and_remove() {
     let mut harness =
         XdsEnabledHarness::start().await.unwrap_or_else(|error| panic!("Failed to start harness: {error}"));
     let port =
@@ -262,7 +288,7 @@ async fn test_codemode_xds_toolkit_add_update_reject_and_remove() {
         .tds("catalog")
         .code_mode(McpCodeModeBuilder::new())
         .tools(["one", "two"].map(|name| {
-            McpToolBuilder::new("catalog", name, "A toolkit target").rest_backend(McpRestBackendBuilder::new(
+            McpToolBuilder::new("catalog", name, "A skill target").rest_backend(McpRestBackendBuilder::new(
                 "catalog_backend",
                 "GET",
                 "/target",
@@ -278,53 +304,61 @@ async fn test_codemode_xds_toolkit_add_update_reject_and_remove() {
     let mut client = McpTestClient::new(address);
     client.initialize().await.unwrap_or_else(|error| panic!("Failed to initialize client: {error}"));
     assert_eq!(
-        get_live_toolkit(&client).await.pointer("/error/code").and_then(serde_json::Value::as_str),
+        read_live_skill(&client).await.pointer("/error/code").and_then(serde_json::Value::as_str),
         Some("not_found")
     );
 
-    let resource_id = mcp_resource_id(SERVER_NAME, "catalog", "live_workflow");
+    let resource_id = mcp_resource_id(SERVER_NAME, "catalog", "live-workflow");
     for instructions in ["First workflow instructions", "Updated workflow instructions"] {
         // The resource identity is authoritative even when its payload supplies another name.
-        let toolkit = McpToolkitBuilder::new("ignored_payload_name", "A live workflow", instructions)
+        let skill_md = format!("---\nname: live-workflow\ndescription: A live workflow\n---\n{instructions}");
+        let skill = McpSkillBuilder::new(inline_string_data_source(skill_md))
+            .name("ignored-payload-name")
             .tool("catalog", "one")
             .tool("catalog", "two")
             .build();
         harness
-            .push_mcp_toolkit(&resource_id, &toolkit)
+            .push_mcp_skill(&resource_id, &skill)
             .await
-            .unwrap_or_else(|error| panic!("Failed to push toolkit: {error}"));
-        let envelope = get_live_toolkit(&client).await;
-        assert_eq!(envelope.pointer("/data/name").and_then(serde_json::Value::as_str), Some("live_workflow"));
+            .unwrap_or_else(|error| panic!("Failed to push skill: {error}"));
+        let envelope = read_live_skill(&client).await;
+        assert_eq!(
+            envelope.pointer("/data/uri").and_then(serde_json::Value::as_str),
+            Some("skill://live-workflow/SKILL.md")
+        );
         assert!(
             envelope
                 .pointer("/data/content")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
-                .starts_with(instructions)
+                .contains(instructions)
         );
     }
 
-    let invalid = McpToolkitBuilder::new("ignored_payload_name", "Invalid replacement", "Rejected instructions")
-        .tool("catalog", "one")
-        .build();
+    let invalid = McpSkillBuilder::new(inline_string_data_source(
+        "---\nname: live-workflow\ndescription: Invalid replacement\n---\n   ",
+    ))
+    .name("ignored-payload-name")
+    .tool("catalog", "one")
+    .build();
     let error = harness
-        .push_mcp_toolkit(&resource_id, &invalid)
+        .push_mcp_skill(&resource_id, &invalid)
         .await
         .err()
-        .unwrap_or_else(|| panic!("Invalid toolkit replacement must be rejected"));
+        .unwrap_or_else(|| panic!("Invalid skill replacement must be rejected"));
     assert!(matches!(error, HarnessError::Nack { .. }), "expected xDS NACK, got {error:?}");
     assert!(
-        get_live_toolkit(&client)
+        read_live_skill(&client)
             .await
             .pointer("/data/content")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
-            .starts_with("Updated workflow instructions")
+            .contains("Updated workflow instructions")
     );
 
-    harness.remove_mcp_toolkit(&resource_id).await.unwrap_or_else(|error| panic!("Failed to remove toolkit: {error}"));
+    harness.remove_mcp_skill(&resource_id).await.unwrap_or_else(|error| panic!("Failed to remove skill: {error}"));
     assert_eq!(
-        get_live_toolkit(&client).await.pointer("/error/code").and_then(serde_json::Value::as_str),
+        read_live_skill(&client).await.pointer("/error/code").and_then(serde_json::Value::as_str),
         Some("not_found")
     );
     harness.shutdown();
@@ -339,14 +373,14 @@ async fn test_codemode_arion_to_arion_upstream_code() {
     let upstream_gateway = McpGatewayBuilder::new("upstream-codemode", SERVER_VERSION)
         .tool(
             McpToolBuilder::new("crm", "find_customer", "Find a customer")
-                .input_schema(inline_string_data_source(
-                    r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
-                ))
+                .input_schema(inline_string_data_source(r#"{"type":"object","properties":{"id":{"type":"string"}}}"#))
                 .rest_backend(McpRestBackendBuilder::new("crm_cluster", "GET", "/customer")),
         )
         .code_mode(McpCodeModeBuilder::new());
     let upstream_config = McpGatewayHttpConfigBuilder::new(upstream_gateway)
-        .build_bootstrap([ClusterBuilder::new("crm_cluster").endpoint(EndpointBuilder::from_socket_addr(crm_backend.addr()))])
+        .build_bootstrap([
+            ClusterBuilder::new("crm_cluster").endpoint(EndpointBuilder::from_socket_addr(crm_backend.addr()))
+        ])
         .build_to_temp()
         .unwrap_or_else(|error| panic!("Failed to build upstream config: {error}"));
     let upstream_arion = ArionInstance::spawn_auto_port(&upstream_config, "http", SpawnOptions::default())
@@ -454,7 +488,9 @@ async fn test_codemode_upstream_code_dialects() {
     let mut mock = start_upstream_code_mock().await;
     let config_path = McpGatewayHttpConfigBuilder::new(
         McpGatewayBuilder::new(SERVER_NAME, SERVER_VERSION)
-            .dynamic_server(DynamicMcpServerBuilder::new("up", "Mixed upstream server.", "mock_mcp", "/mcp").eager_tools())
+            .dynamic_server(
+                DynamicMcpServerBuilder::new("up", "Mixed upstream server.", "mock_mcp", "/mcp").eager_tools(),
+            )
             .tool(
                 McpToolBuilder::new("static_py", "py_exec", "Static Python execution tool")
                     .input_schema(inline_string_data_source(

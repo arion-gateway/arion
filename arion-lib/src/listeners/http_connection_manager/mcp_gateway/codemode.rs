@@ -18,12 +18,10 @@ mod dispatcher;
 mod engine;
 mod error;
 mod hostcalls;
-mod toolkits;
 mod ts_strip;
 mod upstream_code;
 
 pub use error::CodeModeError;
-pub use toolkits::ToolkitRegistry;
 
 use std::{
     fmt::Write as _,
@@ -39,21 +37,24 @@ use serde_json::{Value, json};
 use dispatcher::{CodeModeToolDispatcher, ToolCallRecord, ToolDispatcher};
 use engine::{CodeModeEngine, CodeModeLimits, ExecOutcome, ExecuteRequest};
 
-use super::tools::{
-    ARION_CODEMODE_META_KEY, CODEMODE_EXECUTE_TOOL_NAME, CallToolError, NamespaceSummary, ToolBuilderError,
-    ToolCallContext, ToolsRegistry, serialized_json_size,
+use super::{
+    skills::{SkillRegistry, SkillSummary},
+    tools::{
+        ARION_CODEMODE_META_KEY, CODEMODE_EXECUTE_TOOL_NAME, CallToolError, NamespaceSummary, ToolBuilderError,
+        ToolCallContext, ToolsRegistry, serialized_json_size,
+    },
 };
 use crate::listeners::http_connection_manager::RequestCtx;
 
-const INSTRUCTIONS: &str = "Use `execute` to run TypeScript that composes MCP tools. The execute tool description documents available toolkits and catalog discovery APIs. Invoke only exact qualified tool names.";
+const INSTRUCTIONS: &str = "Use `execute` to run TypeScript that composes MCP tools. The execute tool description documents available skills and catalog discovery APIs. Invoke only exact qualified tool names.";
 
 const EXECUTE_OPENING: &str = "Run TypeScript against a minimal SDK that can programmatically explore and discover tools available from this MCP server, invoke multiple tools, and compose their results.\n";
-const TOOLKIT_INTRO: &str = "\nToolkits are available. A toolkit is a curated collection of tool definitions for a task, optionally with guidance for composing them. Prefer an available toolkit when it matches the work to be done.\n\nAvailable toolkits:\n";
-const TOOLKIT_MORE: &str = "More toolkits are available through catalog.toolkits.list().\n";
-const TOOLKIT_RETRIEVAL: &str = "\nRetrieve a toolkit with catalog.toolkits.get({name}).\n";
+const SKILL_INTRO: &str = "\nSkills are available. A skill packages workflow instructions and optional supporting files for a task. Prefer an available skill when it matches the work to be done.\n\nAvailable skills:\n";
+const SKILL_MORE: &str = "More skills are available through catalog.skills.list().\n";
+const SKILL_RETRIEVAL: &str = "\nRead a skill with catalog.skills.read({name}).\n";
 const NAMESPACE_HEADER: &str = "\nAvailable tool namespaces:\n";
 const NAMESPACE_MORE: &str = "More namespaces are available through catalog.namespaces.list().\n";
-const EXECUTE_GUIDANCE: &str = "\nTo programmatically discover tools and toolkits, use:\n- catalog.namespaces.list({limit?, offset?})\n- catalog.tools.search({query, namespace?, limit?})\n- catalog.tools.list({namespace, limit?, offset?})\n- catalog.tools.describe({namespace, name})\n- catalog.toolkits.list({limit?, offset?})\n- catalog.toolkits.get({name})\n\nInvoke only exact qualified names, preferably with tools[\"namespace.name\"](arguments).\n\nCalls return {ok:true,data,...} or {ok:false,error,...}. Branch on ok, use Promise.all for independent calls, and explicitly return the final value.";
+const EXECUTE_GUIDANCE: &str = "\nTo programmatically discover tools and skills, use:\n- catalog.namespaces.list({limit?, offset?})\n- catalog.tools.search({query, namespace?, limit?})\n- catalog.tools.list({namespace, limit?, offset?})\n- catalog.tools.describe({namespace, name})\n- catalog.skills.list({limit?, offset?})\n- catalog.skills.read({name, path?})\n\nInvoke only exact qualified names, preferably with tools[\"namespace.name\"](arguments).\n\nCalls return {ok:true,data,...} or {ok:false,error,...}. Branch on ok, use Promise.all for independent calls, and explicitly return the final value.";
 const UPSTREAM_CODE_GUIDANCE: &str = "\n\nFor upstream MCP tools that execute source code (isolated from this script's variables):\n- JS/TS: tools[\"ns.tool\"]({ code: upstream.code(async (args) => { ... }, { key: val }) })\n- Python/other: tools[\"ns.tool\"]({ code: upstream.code(upstream.raw`...`, { key: val }) })";
 const MAX_EXECUTE_DESCRIPTION_BYTES: usize = 4 * 1024;
 
@@ -91,7 +92,7 @@ fn format_namespace_entry(namespace: &NamespaceSummary) -> String {
 }
 
 fn execute_description(
-    toolkits: &[toolkits::ToolkitSummary],
+    skills: &[SkillSummary],
     namespaces: &[NamespaceSummary],
     more_namespaces: bool,
     include_upstream_code_guidance: bool,
@@ -100,13 +101,13 @@ fn execute_description(
         EXECUTE_GUIDANCE.len() + if include_upstream_code_guidance { UPSTREAM_CODE_GUIDANCE.len() } else { 0 };
 
     let mut description = String::from(EXECUTE_OPENING);
-    if !toolkits.is_empty() {
-        description.push_str(TOOLKIT_INTRO);
+    if !skills.is_empty() {
+        description.push_str(SKILL_INTRO);
         let namespace_reserve = if namespaces.is_empty() { 0 } else { NAMESPACE_HEADER.len() + NAMESPACE_MORE.len() };
-        let reserved = TOOLKIT_MORE.len() + TOOLKIT_RETRIEVAL.len() + namespace_reserve + guidance_len;
+        let reserved = SKILL_MORE.len() + SKILL_RETRIEVAL.len() + namespace_reserve + guidance_len;
         let mut omitted = false;
-        for toolkit in toolkits {
-            let entry = format!("- {} — {}\n", toolkit.name, toolkit.description);
+        for skill in skills {
+            let entry = format!("- {} — {}\n", skill.name, skill.description);
             if description.len() + entry.len() + reserved > MAX_EXECUTE_DESCRIPTION_BYTES {
                 omitted = true;
                 break;
@@ -114,9 +115,9 @@ fn execute_description(
             description.push_str(&entry);
         }
         if omitted {
-            description.push_str(TOOLKIT_MORE);
+            description.push_str(SKILL_MORE);
         }
-        description.push_str(TOOLKIT_RETRIEVAL);
+        description.push_str(SKILL_RETRIEVAL);
     }
 
     if !namespaces.is_empty() {
@@ -153,24 +154,24 @@ struct ExecuteToolArguments {
 /// The exclusive MCP surface selected by a code-mode gateway.
 pub(crate) struct CodeMode {
     engine: CodeModeEngine,
+    tools: StdArc<ToolsRegistry>,
+    skills: StdArc<SkillRegistry>,
     max_output_bytes: usize,
-    toolkits: StdArc<ToolkitRegistry>,
     execute_input_validator: &'static jsonschema::Validator,
 }
 
 impl std::fmt::Debug for CodeMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CodeMode")
-            .field("max_output_bytes", &self.max_output_bytes)
-            .field("toolkits", &self.toolkits)
-            .finish_non_exhaustive()
+        f.debug_struct("CodeMode").field("max_output_bytes", &self.max_output_bytes).finish_non_exhaustive()
     }
 }
 
 impl CodeMode {
-    pub fn try_new(config: &McpCodeMode) -> Result<Self, ToolBuilderError> {
-        let toolkits = ToolkitRegistry::with_config(config.toolkits.clone())
-            .map_err(|error| ToolBuilderError::InvalidToolkit(error.to_string()))?;
+    pub fn try_new(
+        config: &McpCodeMode,
+        tools: StdArc<ToolsRegistry>,
+        skills: StdArc<SkillRegistry>,
+    ) -> Result<Self, ToolBuilderError> {
         let limits = CodeModeLimits {
             execution_timeout: config.execution_timeout,
             memory_bytes: config.memory_limit_bytes,
@@ -183,33 +184,27 @@ impl CodeMode {
         let engine = CodeModeEngine::try_new_with_artifact(limits, config.engine_artifact_path.as_deref())?;
         let execute_input_validator =
             EXECUTE_INPUT_VALIDATOR.as_ref().map_err(|error| CodeModeError::ExecuteSchema(error.clone()))?;
-        Ok(Self {
-            engine,
-            max_output_bytes: config.max_output_bytes,
-            toolkits: StdArc::new(toolkits),
-            execute_input_validator,
-        })
+        Ok(Self { engine, tools, skills, max_output_bytes: config.max_output_bytes, execute_input_validator })
     }
 
     pub const fn instructions() -> &'static str {
         INSTRUCTIONS
     }
 
-    pub fn toolkits(&self) -> &StdArc<ToolkitRegistry> {
-        &self.toolkits
-    }
-
     pub async fn list_tools(
         &self,
-        tools: &ToolsRegistry,
         req_ext: &http::Extensions,
         req_ctx: &RequestCtx,
     ) -> Result<model::ListToolsResult, CallToolError> {
-        tools.ensure_tools_current(req_ctx).await?;
-        let toolkits = self.toolkits.visible_summaries(tools, req_ext);
-        let namespaces = tools.catalog_namespaces(req_ext, Some(100), Some(0))?;
-        let description =
-            execute_description(&toolkits, &namespaces.items, namespaces.has_more, tools.has_mcp_tools(req_ext));
+        self.tools.ensure_tools_current(req_ctx).await?;
+        let visible_skills = self.skills.visible_summaries(req_ext);
+        let namespaces = self.tools.catalog_namespaces(req_ext, Some(100), Some(0))?;
+        let description = execute_description(
+            &visible_skills,
+            &namespaces.items,
+            namespaces.has_more,
+            self.tools.has_mcp_tools(req_ext),
+        );
         let Value::Object(input_schema) = &*EXECUTE_INPUT_SCHEMA else { unreachable!() };
         let execute_tool = Tool::new(CODEMODE_EXECUTE_TOOL_NAME, description, StdArc::new(input_schema.clone()))
             .with_meta(model::MetaObject(serde_json::Map::from_iter([(
@@ -240,14 +235,13 @@ impl CodeMode {
 
     pub async fn call_tool(
         &self,
-        registry: &StdArc<ToolsRegistry>,
         cx: ToolCallContext<'_>,
         name: &str,
         arguments: Value,
     ) -> Result<model::CallToolResult, CallToolError> {
         let request = self.prepare_execute(name, arguments)?;
         let dispatcher =
-            StdArc::new(CodeModeToolDispatcher::new(StdArc::clone(registry), StdArc::clone(&self.toolkits), cx));
+            StdArc::new(CodeModeToolDispatcher::new(StdArc::clone(&self.tools), StdArc::clone(&self.skills), cx));
 
         let outcome = self.engine.execute(request, StdArc::clone(&dispatcher) as StdArc<dyn ToolDispatcher>).await;
         if matches!(&outcome.result, Err(CodeModeError::ConcurrencyLimit)) {

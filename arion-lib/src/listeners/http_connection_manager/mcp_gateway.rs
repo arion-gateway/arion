@@ -17,6 +17,7 @@ pub mod codemode;
 pub(crate) mod embeddings;
 pub mod mcp;
 pub mod rbac;
+pub mod skills;
 pub mod tools;
 pub mod transport;
 pub mod uniqueness;

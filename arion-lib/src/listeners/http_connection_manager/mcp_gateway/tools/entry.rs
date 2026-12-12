@@ -155,10 +155,9 @@ impl ToolEntry {
     }
 
     pub fn upstream_code_summary(&self) -> Option<UpstreamCodeSummary> {
-        self.upstream_code.as_ref().map(|uc| UpstreamCodeSummary {
-            language: uc.language,
-            code_argument: uc.code_argument.clone(),
-        })
+        self.upstream_code
+            .as_ref()
+            .map(|uc| UpstreamCodeSummary { language: uc.language, code_argument: uc.code_argument.clone() })
     }
 
     pub fn compact(&self) -> CompactToolDefinition {
@@ -339,7 +338,7 @@ pub(crate) fn catalog_page<T>(
 }
 
 /// Convert configuration RBAC to runtime RBAC
-pub(super) fn convert_config_rbac_to_runtime(config_rbac: &McpToolRbac) -> ToolRbac {
+pub(crate) fn convert_config_rbac_to_runtime(config_rbac: &McpToolRbac) -> ToolRbac {
     let action = match config_rbac.action {
         Action::Allow => RbacAction::Allow,
         Action::Deny => RbacAction::Deny,

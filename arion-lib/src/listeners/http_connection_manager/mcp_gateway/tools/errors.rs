@@ -277,9 +277,8 @@ pub enum ToolBuilderError {
     #[cfg(feature = "codemode")]
     #[error("Invalid Code Mode configuration: {0}")]
     InvalidCodeMode(#[from] super::super::codemode::CodeModeError),
-    #[cfg(feature = "codemode")]
-    #[error("Invalid Code Mode toolkit configuration: {0}")]
-    InvalidToolkit(String),
+    #[error("Invalid skill configuration: {0}")]
+    InvalidSkill(#[from] super::super::skills::SkillError),
 }
 
 impl From<upon::Error> for ToolBuilderError {

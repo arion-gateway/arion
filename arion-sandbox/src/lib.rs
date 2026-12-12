@@ -143,7 +143,7 @@ const SDK_SOURCE: &str = r#"
   };
   const enumerationError = () => {
     throw new Error(
-      "tools cannot be enumerated; use catalog.tools.search, catalog.tools.list, or catalog.toolkits.list"
+      "tools cannot be enumerated; use catalog.tools.search, catalog.tools.list, or catalog.skills.list"
     );
   };
 
@@ -239,9 +239,9 @@ const SDK_SOURCE: &str = r#"
       list: method("tools_list"),
       describe: method("tools_describe")
     }),
-    toolkits: Object.freeze({
-      list: method("toolkits_list"),
-      get: method("toolkits_get")
+    skills: Object.freeze({
+      list: method("skills_list"),
+      read: method("skills_read")
     })
   });
 

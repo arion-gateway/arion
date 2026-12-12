@@ -319,13 +319,26 @@ impl McpTestClient {
     }
 
     pub async fn initialize(&mut self) -> Result<Value> {
+        self.initialize_with_capabilities(json!({})).await
+    }
+
+    pub async fn initialize_with_skills(&mut self) -> Result<Value> {
+        self.initialize_with_capabilities(json!({
+            "extensions": {
+                "io.modelcontextprotocol/skills": {}
+            }
+        }))
+        .await
+    }
+
+    async fn initialize_with_capabilities(&mut self, capabilities: Value) -> Result<Value> {
         let request = McpJsonRpcRequest {
             jsonrpc: "2.0".to_owned(),
             id: Some(1),
             method: "initialize".to_owned(),
             params: json!({
                 "protocolVersion": "2024-11-05",
-                "capabilities": {},
+                "capabilities": capabilities,
                 "clientInfo": {
                     "name": "test-client",
                     "version": "1.0.0"
@@ -344,6 +357,15 @@ impl McpTestClient {
         }
 
         Ok(response.result.unwrap_or(Value::Null))
+    }
+
+    pub async fn call_method(&self, method: impl Into<String>, params: Value) -> Result<Value> {
+        let request = McpJsonRpcRequest { jsonrpc: "2.0".to_owned(), id: Some(10), method: method.into(), params };
+        let (response, _) = self.send_request(&request).await?;
+        if let Some(error) = response.error {
+            return Err(Error::Http(format!("RPC error ({}): {}", error.code, error.message)));
+        }
+        response.result.ok_or_else(|| Error::Http("No result in response".to_owned()))
     }
 
     pub async fn list_tools(&self) -> Result<ListToolsResult> {

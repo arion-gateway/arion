@@ -16,8 +16,8 @@ message McpGateway {
     // the default result limit.
     ToolSearch search = 3;
     // Optional xDS Tool Discovery Service. When set, Tool, DynamicMcpServer,
-    // OpenApiToolSource, and CodeMode-only Toolkit resources matching this
-    // configuration are consumed over xDS.
+    // OpenApiToolSource, and Skill resources matching this configuration are
+    // consumed over xDS.
     TdsSpecifier tds = 4;
     // Upstream MCP servers whose tools are discovered at runtime by calling
     // tools/list on the upstream and materialised into this filter's registry.
@@ -35,6 +35,8 @@ message McpGateway {
     // OpenAPI documents whose operations are expanded into REST-backed tools
     // at configuration time.
     repeated OpenApiToolSource open_api_tool_sources = 10;
+    // Curated Agent Skills exposed via `io.modelcontextprotocol/skills`.
+    repeated Skill skills = 11;
 }
 
 // Server info
@@ -65,8 +67,8 @@ message CodeMode {
     uint64 memory_limit_bytes = 5;
     // Optional override for the vendored sandbox component.
     optional string engine_artifact_path = 6;
-    // CodeMode-only curated tool references available through the catalog SDK.
-    repeated Toolkit toolkits = 7;
+    reserved 7;
+    reserved "toolkits";
 }
 
 // Tool configuration
@@ -206,8 +208,8 @@ message OpenApiToolSource {
 }
 
 // Tool Discovery Service binding. config_name selects which TDS stream's
-// Tool, DynamicMcpServer, OpenApiToolSource, and CodeMode-only Toolkit
-// resources this filter consumes (resource IDs are of the form
+// Tool, DynamicMcpServer, OpenApiToolSource, and Skill resources this filter
+// consumes (resource IDs are of the form
 // "{server_info.name}/{config_name}/{resource_name}").
 message TdsSpecifier {
   string config_name = 1;
@@ -278,16 +280,33 @@ message RemoteEmbeddings {
     optional uint32 max_batch_size = 6;
 }
 
-// A globally named, CodeMode-only curated Tool list reference.
-// This simplifies the discovery of a (sub)set of tools related to a task.
-message Toolkit {
+// An Agent Skill package exposed via `io.modelcontextprotocol/skills`
+// (`skill://<name>/SKILL.md`).
+message Skill {
+    // Optional canonical skill name (`agentskills.io` format: 1..=64 lowercase
+    // ASCII alphanumeric characters and single hyphens). When set, it must
+    // match the `name` field in `skill_md` frontmatter; when omitted, Arion
+    // uses the frontmatter `name`.
     string name = 1;
-    string description = 2;
-    string instructions = 3;
-    repeated ToolkitToolRef tools = 4;
+    // Complete SKILL.md document (YAML frontmatter + Markdown body).
+    envoy.config.core.v3.DataSource skill_md = 2;
+    // Optional gateway tools referenced by this skill. When specified, every
+    // referenced tool must exist and be permitted for the caller to see or
+    // read the skill.
+    repeated SkillToolRef tools = 3;
+    // Optional supporting files exposed under `skill://<name>/<path>`.
+    repeated SkillFile files = 4;
+    // Optional direct RBAC policy on the skill itself.
+    optional ToolRbac rbac = 5;
 }
 
-message ToolkitToolRef {
+message SkillToolRef {
     string namespace = 1;
     string name = 2;
+}
+
+message SkillFile {
+    // Relative POSIX path inside the skill directory (e.g. "references/api.md").
+    string path = 1;
+    envoy.config.core.v3.DataSource content = 2;
 }

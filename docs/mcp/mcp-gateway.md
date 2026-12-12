@@ -98,7 +98,9 @@ The list includes `weather.get_forecast`; its call sends
 the upstream body is returned as text content. Initialization and listing work
 without a running REST backend; a successful call requires one.
 
-The endpoint supports `initialize`, `ping`, `tools/list` and `tools/call`.
+The endpoint supports `initialize`, `ping`, `tools/list`, `tools/call`,
+`resources/list`, `resources/templates/list`, `resources/read`,
+`resources/directory/read`, `skills/list` and `skills/get`.
 Follow-up MCP requests carry the session header. Responses are JSON, although
 clients must accept both JSON and event-stream media types. `DELETE /mcp`
 ends the session; idle sessions expire after five minutes. `GET /mcp` returns
@@ -217,6 +219,46 @@ upstream server still owns result shapes: `output_schema` is not enforced for
 MCP backends. This checkout uses `cluster`/`path` and `disclosure_mode`, where
 some website examples still use URL-based fields.
 
+## Skills
+
+Gateways in either mode can publish Agent Skills through the
+`io.modelcontextprotocol/skills` MCP extension (`skills/list`, `skills/get`,
+`resources/list`, `resources/templates/list`, `resources/read` and
+`resources/directory/read`). Add `skills` under the gateway's `typed_config`
+with a standard `SKILL.md` data source:
+
+```yaml
+skills:
+  - skill_md:
+      inline_string: |
+        ---
+        name: open-customer-case
+        description: Find a customer and open a linked support case.
+        ---
+        Find the customer with `crm.find_customer`, then open a case with
+        `support.create_case` using the returned customer ID.
+    tools:
+      - namespace: crm
+        name: find_customer
+      - namespace: support
+        name: create_case
+    files:
+      - path: references/escalation.md
+        content:
+          filename: /etc/arion/skills/open-customer-case/references/escalation.md
+```
+
+Skill names follow `agentskills.io` (`1..=64` lowercase ASCII letters, digits
+and single hyphens) and are served verbatim at `skill://<name>/SKILL.md`, with
+supporting files under `skill://<name>/<path>`. Optional `tools` references
+gate visibility so a skill is only exposed when every referenced tool exists
+and is permitted for the caller; optional `rbac` adds direct authorization on
+the skill itself. Clients that declare
+`extensions["io.modelcontextprotocol/skills"]` in `initialize` discover skills
+via `skills/list` and `skills/get` and read files via `resources/read`. In
+`code_mode`, scripts can also read skills directly through
+`catalog.skills.{list, read}`.
+
 ## Code mode
 
 Build with `cargo build -p arion-proxy --features codemode`, then replace
@@ -230,8 +272,8 @@ if (!forecast.ok) return { error: forecast.error.code };
 return forecast.data;
 ```
 
-Scripts discover tools through `catalog.namespaces`, `catalog.tools` and
-`catalog.toolkits`, and call them through `tools`. Calls return an
+Scripts discover tools and skills through `catalog.namespaces`, `catalog.tools`
+and `catalog.skills`, and call tools through `tools`. Calls return an
 `{ ok: true, data }` or `{ ok: false, error }` envelope. The sandbox has no
 direct filesystem, environment or network access. `tool_search` and HTTP
 `/mcp/search` are absent in code mode; use `catalog.tools.search` instead.
@@ -239,9 +281,8 @@ direct filesystem, environment or network access. `tool_search` and HTTP
 Default per-gateway limits include 30 seconds per execution, 100 host calls,
 32 concurrent executions, eight concurrent tool calls per execution, 1 MiB
 output and 64 MiB memory. Process-wide `runtime.codemode` settings cap the pool
-and per-sandbox memory. Optional `code_mode.toolkits` bundle at least two tools
-with composition instructions; a caller sees a toolkit only when every member
-exists and is permitted. See the
+and per-sandbox memory. A caller sees a skill only when its optional `rbac`
+passes and every referenced tool exists and is permitted. See the
 [code-mode guide](https://arion-gateway.dev/docs/mcp-gateway/code-mode/) and
 [SDK reference](https://arion-gateway.dev/reference/sdk/code-mode-sdk-and-limits/).
 
@@ -346,7 +387,7 @@ static tool or applied to every tool from a dynamic server or OpenAPI source.
 
 With an xDS control plane, add `tds: { config_name: main }` under the gateway's
 `typed_config`. Delta TDS delivers `Tool`, `OpenApiToolSource`,
-`DynamicMcpServer` and code-mode `Toolkit` resources. Resource IDs are
+`DynamicMcpServer` and `Skill` resources. Resource IDs are
 `<server_info.name>/<config_name>/<resource_name>`; for a tool, the resource
 name is its qualified name. Neither scope component may contain `/`, and
 TDS-enabled gateway server names must be unique per process. See

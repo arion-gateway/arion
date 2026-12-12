@@ -789,7 +789,7 @@ mod tests {
         let engine = CodeModeEngine::try_new(limits).expect("codemode engine");
         let outcome = engine
             .execute(
-                ExecuteRequest::new("return await catalog.toolkits.get({name: 'large'})"),
+                ExecuteRequest::new("return await catalog.skills.read({name: 'large'})"),
                 StdArc::new(LargeCatalog),
             )
             .await;

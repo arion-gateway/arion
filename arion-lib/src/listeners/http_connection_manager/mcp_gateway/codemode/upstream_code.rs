@@ -204,9 +204,8 @@ pub(super) fn project_result(result: CallToolResult, format: UpstreamCodeResultF
 
 fn project_arion_execute(result: CallToolResult, omitted: usize) -> Value {
     let text = joined_text(&result.content);
-    let payload = result
-        .structured_content
-        .or_else(|| text.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()));
+    let payload =
+        result.structured_content.or_else(|| text.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()));
 
     let Some(Value::Object(mut obj)) = payload else {
         let mut message = text.unwrap_or_else(|| "The upstream execute tool returned an invalid response".to_owned());
@@ -287,8 +286,8 @@ mod tests {
             code_argument: UpstreamCodeConfig::default_code_argument(),
             result_format: UpstreamCodeResultFormat::Auto,
         };
-        let err = assemble_source(Some(&py_cfg), UpstreamCodeKind::Function, "async () => 1".to_owned(), None)
-            .unwrap_err();
+        let err =
+            assemble_source(Some(&py_cfg), UpstreamCodeKind::Function, "async () => 1".to_owned(), None).unwrap_err();
         assert!(err.contains("python"), "{err}");
     }
 

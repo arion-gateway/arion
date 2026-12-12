@@ -32,10 +32,10 @@ mod search;
 mod tests;
 
 pub use dynamic::DynamicMcpServerEntry;
-pub(crate) use entry::catalog_page;
 pub use entry::{
     CatalogPage, CompactToolDefinition, NamespaceSummary, ToolDefinition, ToolEntry, ToolSource, UpstreamCodeToolRef,
 };
+pub(crate) use entry::{catalog_page, convert_config_rbac_to_runtime};
 pub use errors::{CallToolError, ToolBuilderError};
 #[cfg(test)]
 pub(crate) use invoke::TestCallContext;
@@ -316,22 +316,10 @@ impl ToolsRegistry {
         pinned.iter().filter(|(_, entry)| entry.is_permitted(req_ext)).map(|(_, entry)| StdArc::clone(entry)).collect()
     }
 
-    /// Returns `None` when any requested entry is absent or unauthorized.
-    pub fn permitted_entries_by_id(
-        &self,
-        req_ext: &http::Extensions,
-        ids: &[ToolId],
-    ) -> Option<Vec<StdArc<ToolEntry>>> {
+    /// Returns `false` when any requested entry is absent or unauthorized.
+    pub fn are_tools_permitted(&self, req_ext: &http::Extensions, ids: &[ToolId]) -> bool {
         let pinned = self.tools.pin();
-        let mut entries = Vec::with_capacity(ids.len());
-        for id in ids {
-            let entry = pinned.get(id)?;
-            if !entry.is_permitted(req_ext) {
-                return None;
-            }
-            entries.push(StdArc::clone(entry));
-        }
-        Some(entries)
+        ids.iter().all(|id| pinned.get(id).is_some_and(|entry| entry.is_permitted(req_ext)))
     }
 
     pub fn catalog_namespaces(

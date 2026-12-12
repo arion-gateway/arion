@@ -25,14 +25,12 @@ use smol_str::SmolStr;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    toolkits::ToolkitRegistry,
-    upstream_code::{self, UpstreamCodePayload},
-};
+use super::upstream_code::{self, UpstreamCodePayload};
 use crate::listeners::http_connection_manager::{
     RequestCtx,
     mcp_gateway::{
         mcp::Session,
+        skills::{SKILL_MD_PATH, SkillRegistry},
         tools::{CallToolError, ToolCallContext, ToolId, ToolSearchRequest, ToolsRegistry},
     },
 };
@@ -70,8 +68,8 @@ pub enum CatalogRequest {
     ToolsSearch { query: String, namespace: Option<SmolStr>, limit: Option<usize> },
     ToolsList { namespace: SmolStr, limit: Option<usize>, offset: Option<usize> },
     ToolsDescribe { namespace: SmolStr, name: SmolStr },
-    ToolkitsList { limit: Option<usize>, offset: Option<usize> },
-    ToolkitsGet { name: SmolStr },
+    SkillsList { limit: Option<usize>, offset: Option<usize> },
+    SkillsRead { name: SmolStr, path: Option<SmolStr> },
 }
 
 /// An infrastructure failure while dispatching a sandbox request.
@@ -98,7 +96,7 @@ pub struct ToolCallRecord {
 
 pub struct CodeModeToolDispatcher {
     tools: StdArc<ToolsRegistry>,
-    toolkits: StdArc<ToolkitRegistry>,
+    skills: StdArc<SkillRegistry>,
     request_extensions: http::Extensions,
     request_headers: http::HeaderMap,
     request_context: RequestCtx,
@@ -107,10 +105,10 @@ pub struct CodeModeToolDispatcher {
 }
 
 impl CodeModeToolDispatcher {
-    pub fn new(tools: StdArc<ToolsRegistry>, toolkits: StdArc<ToolkitRegistry>, cx: ToolCallContext<'_>) -> Self {
+    pub fn new(tools: StdArc<ToolsRegistry>, skills: StdArc<SkillRegistry>, cx: ToolCallContext<'_>) -> Self {
         Self {
             tools,
-            toolkits,
+            skills,
             request_extensions: cx.extensions.clone(),
             request_headers: cx.headers.clone(),
             request_context: cx.request.clone(),
@@ -224,12 +222,12 @@ impl ToolDispatcher for CodeModeToolDispatcher {
                             .ok_or_else(|| CallToolError::ToolNotFound(id.qualified_name()))
                             .and_then(to_value)
                     },
-                    CatalogRequest::ToolkitsList { limit, offset } => {
-                        self.toolkits.list(&self.tools, &self.request_extensions, limit, offset).and_then(to_value)
+                    CatalogRequest::SkillsList { limit, offset } => {
+                        self.skills.catalog_list(&self.request_extensions, limit, offset).and_then(to_value)
                     },
-                    CatalogRequest::ToolkitsGet { name } => self
-                        .toolkits
-                        .get(&self.tools, &self.request_extensions, &name)
+                    CatalogRequest::SkillsRead { name, path } => self
+                        .skills
+                        .read_file(&self.request_extensions, &name, path.as_deref().unwrap_or(SKILL_MD_PATH))
                         .ok_or_else(|| CallToolError::ToolNotFound(name.to_string()))
                         .and_then(to_value),
                 }
@@ -323,8 +321,8 @@ pub(super) fn joined_text(content: &[ContentBlock]) -> Option<String> {
 mod tests {
     use arion_configuration::config::network_filters::{
         http_connection_manager::http_filters::mcp_gateway::{
-            DisclosureMode, EmbeddingVector, HttpUpstreamPolicy, McpRbacPermission, McpTool, McpToolRbac,
-            McpToolSearch, McpToolkit, McpToolkitToolRef, UpstreamBackend, UpstreamLimits,
+            DisclosureMode, EmbeddingVector, HttpUpstreamPolicy, McpRbacPermission, McpSkill, McpSkillToolRef, McpTool,
+            McpToolRbac, McpToolSearch, UpstreamBackend, UpstreamLimits,
         },
         network_rbac::Action,
     };
@@ -355,30 +353,33 @@ mod tests {
         }
     }
 
-    fn empty_toolkits() -> StdArc<ToolkitRegistry> {
-        StdArc::new(ToolkitRegistry::with_config(Vec::new()).unwrap())
+    fn empty_skills(tools: &StdArc<ToolsRegistry>) -> StdArc<SkillRegistry> {
+        StdArc::new(SkillRegistry::with_config(StdArc::clone(tools), Vec::new()).unwrap())
     }
 
     #[test]
     fn catalog_request_identifiers_remain_owned() {
         for request in [
             json!({"operation": "tools_describe", "namespace": "fresh_catalog_namespace", "name": "fresh_catalog_tool"}),
-            json!({"operation": "toolkits_get", "name": "fresh_catalog_toolkit"}),
+            json!({"operation": "skills_read", "name": "fresh-catalog-skill", "path": "fresh/file.md"}),
             json!({"operation": "tools_search", "query": "fresh_catalog_query", "namespace": "fresh_catalog_namespace"}),
         ] {
             serde_json::from_value::<CatalogRequest>(request).unwrap();
         }
-        for value in ["fresh_catalog_namespace", "fresh_catalog_tool", "fresh_catalog_toolkit", "fresh_catalog_query"] {
+        for value in [
+            "fresh_catalog_namespace",
+            "fresh_catalog_tool",
+            "fresh-catalog-skill",
+            "fresh/file.md",
+            "fresh_catalog_query",
+        ] {
             assert!(arion_interner::InternedStr::lookup(value).is_none(), "{value} must not be interned");
         }
     }
 
-    fn dispatcher_with(
-        tools: StdArc<ToolsRegistry>,
-        toolkits: StdArc<ToolkitRegistry>,
-    ) -> StdArc<CodeModeToolDispatcher> {
+    fn dispatcher_with(tools: StdArc<ToolsRegistry>, skills: StdArc<SkillRegistry>) -> StdArc<CodeModeToolDispatcher> {
         let cx = crate::listeners::http_connection_manager::mcp_gateway::tools::TestCallContext::default();
-        StdArc::new(CodeModeToolDispatcher::new(tools, toolkits, cx.context()))
+        StdArc::new(CodeModeToolDispatcher::new(tools, skills, cx.context()))
     }
 
     #[tokio::test]
@@ -393,7 +394,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let dispatcher = dispatcher_with(tools, empty_toolkits());
+        let skills = empty_skills(&tools);
+        let dispatcher = dispatcher_with(tools, skills);
 
         let result = StdArc::clone(&dispatcher)
             .call_tool(
@@ -425,7 +427,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let dispatcher = dispatcher_with(tools, empty_toolkits());
+        let skills = empty_skills(&tools);
+        let dispatcher = dispatcher_with(tools, skills);
 
         let first = StdArc::clone(&dispatcher).call_tool(
             1,
@@ -461,7 +464,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let dispatcher = dispatcher_with(tools, empty_toolkits());
+        let skills = empty_skills(&tools);
+        let dispatcher = dispatcher_with(tools, skills);
 
         let search = StdArc::clone(&dispatcher)
             .catalog(
@@ -475,7 +479,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_and_unauthorized_toolkits_have_the_same_catalog_error() {
+    async fn missing_and_unauthorized_skills_have_the_same_catalog_error() {
         let denied_rbac = McpToolRbac {
             action: Action::Allow,
             permissions: vec![McpRbacPermission::JwtHeader { field: "kid".into(), value: "required".into() }],
@@ -490,26 +494,31 @@ mod tests {
             )
             .unwrap(),
         );
-        let toolkits = StdArc::new(
-            ToolkitRegistry::with_config(vec![McpToolkit {
-                name: "protected".into(),
-                description: "Protected workflow".into(),
-                instructions: "Use both protected tools.".into(),
-                tools: vec![
-                    McpToolkitToolRef { namespace: "test".into(), name: "allowed".into() },
-                    McpToolkitToolRef { namespace: "test".into(), name: "denied".into() },
-                ],
-            }])
+        let skills = StdArc::new(
+            SkillRegistry::with_config(
+                StdArc::clone(&tools),
+                vec![McpSkill {
+                    name: Some("protected".into()),
+                    skill_md: "---\nname: protected\ndescription: Protected workflow\n---\nUse both protected tools."
+                        .into(),
+                    tools: vec![
+                        McpSkillToolRef { namespace: "test".into(), name: "allowed".into() },
+                        McpSkillToolRef { namespace: "test".into(), name: "denied".into() },
+                    ],
+                    files: Vec::new(),
+                    rbac: None,
+                }],
+            )
             .unwrap(),
         );
-        let dispatcher = dispatcher_with(tools, toolkits);
+        let dispatcher = dispatcher_with(tools, skills);
 
         let protected = StdArc::clone(&dispatcher)
-            .catalog(CatalogRequest::ToolkitsGet { name: "protected".into() }, CancellationToken::new())
+            .catalog(CatalogRequest::SkillsRead { name: "protected".into(), path: None }, CancellationToken::new())
             .await
             .unwrap();
         let missing = StdArc::clone(&dispatcher)
-            .catalog(CatalogRequest::ToolkitsGet { name: "missing".into() }, CancellationToken::new())
+            .catalog(CatalogRequest::SkillsRead { name: "missing".into(), path: None }, CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(protected, missing);
