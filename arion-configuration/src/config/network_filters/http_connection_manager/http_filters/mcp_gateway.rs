@@ -37,6 +37,8 @@ pub struct McpGateway {
     pub dynamic_mcp_servers: Vec<DynamicMcpServer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_api_tool_sources: Vec<McpOpenApiToolSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<McpSkill>,
     pub tds: Option<TdsSpecifier>,
 }
 
@@ -71,8 +73,6 @@ pub struct McpCodeMode {
     pub memory_limit_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_artifact_path: Option<SmolStr>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub toolkits: Vec<McpToolkit>,
 }
 
 impl McpCodeMode {
@@ -111,23 +111,33 @@ impl Default for McpCodeMode {
             max_output_bytes: Self::default_max_output_bytes(),
             memory_limit_bytes: Self::default_memory_limit_bytes(),
             engine_artifact_path: None,
-            toolkits: Vec::new(),
         }
     }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-pub struct McpToolkit {
-    pub name: InternedStr,
-    pub description: SmolStr,
-    pub instructions: SmolStr,
-    pub tools: Vec<McpToolkitToolRef>,
+pub struct McpSkill {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<InternedStr>,
+    pub skill_md: SmolStr,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<McpSkillToolRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<McpSkillFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rbac: Option<McpToolRbac>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-pub struct McpToolkitToolRef {
+pub struct McpSkillToolRef {
     pub namespace: InternedStr,
     pub name: InternedStr,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct McpSkillFile {
+    pub path: SmolStr,
+    pub content: SmolStr,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -209,6 +219,73 @@ pub struct McpTool {
     pub embedding: EmbeddingVector,
     #[serde(default)]
     pub disclosure_mode: DisclosureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_code: Option<UpstreamCodeConfig>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamCodeLanguage {
+    Javascript,
+    Typescript,
+    Python,
+    Other,
+}
+
+impl UpstreamCodeLanguage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Javascript => "javascript",
+            Self::Typescript => "typescript",
+            Self::Python => "python",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamCodeShape {
+    #[default]
+    FunctionExpression,
+    FunctionBody,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamCodeResultFormat {
+    #[default]
+    Auto,
+    ArionExecute,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct UpstreamCodeConfig {
+    #[serde(default = "UpstreamCodeConfig::default_code_argument")]
+    pub code_argument: SmolStr,
+    pub language: UpstreamCodeLanguage,
+    #[serde(default)]
+    pub code_shape: UpstreamCodeShape,
+    #[serde(default)]
+    pub result_format: UpstreamCodeResultFormat,
+}
+
+impl UpstreamCodeConfig {
+    #[must_use]
+    pub fn default_code_argument() -> SmolStr {
+        SmolStr::new_inline("code")
+    }
+
+    #[must_use]
+    pub fn arion_execute() -> Self {
+        Self {
+            code_argument: Self::default_code_argument(),
+            language: UpstreamCodeLanguage::Typescript,
+            code_shape: UpstreamCodeShape::FunctionBody,
+            result_format: UpstreamCodeResultFormat::ArionExecute,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -370,13 +447,14 @@ mod envoy_conversions {
         HttpUpstreamPolicy as ArionHttpUpstreamPolicy, JwtClaimMatcher, JwtHeaderMatcher,
         McpGateway as ArionMcpGateway, OpenApiToolSource as ArionOpenApiToolSource, Permission as ArionPermission,
         QueryParam as ArionMcpQueryParams, RemoteEmbeddings as ArionRemoteEmbeddings, ServerInfo as ArionMcpServerInfo,
+        Skill as ArionSkill, SkillFile as ArionSkillFile, SkillToolRef as ArionSkillToolRef,
         TdsSpecifier as ArionTdsSpecifier, Tool as ArionTool, ToolRbac as ArionToolRbac, ToolSearch as ArionToolSearch,
-        Toolkit as ArionToolkit, ToolkitToolRef as ArionToolkitToolRef, mcp_gateway::Mode as ArionMcpGatewayMode,
+        UpstreamCode as ArionUpstreamCode, mcp_gateway::Mode as ArionMcpGatewayMode,
         mcp_server_backend::TransportUpstream as ArionTransportUpstream, permission,
         rest_backend::Body as ArionRestBody, tool::UpstreamBackend as ArionUpstreamBackend,
-        tool_rbac::Action as ArionAction,
+        tool_rbac::Action as ArionAction, upstream_code as arion_upstream_code,
     };
-    use tracing::{info, warn};
+    use tracing::info;
 
     fn intern_identifier(value: &str, field: &'static str) -> Result<InternedStr, GenericError> {
         value.try_to_interned_str().ok_or_else(|| {
@@ -411,6 +489,7 @@ mod envoy_conversions {
                 search,
                 tools,
                 open_api_tool_sources,
+                skills,
                 upstream_timeout,
                 max_upstream_response_bytes,
                 dynamic_mcp_servers,
@@ -425,6 +504,7 @@ mod envoy_conversions {
             let tools = tools.into_iter().map(TryInto::try_into).collect::<Result<Vec<_>, _>>()?;
             let open_api_tool_sources =
                 open_api_tool_sources.into_iter().map(TryInto::try_into).collect::<Result<Vec<_>, _>>()?;
+            let skills = skills.into_iter().map(TryInto::try_into).collect::<Result<Vec<_>, _>>()?;
             let upstream_limits = parse_upstream_limits(upstream_timeout, max_upstream_response_bytes)?;
             let dynamic_mcp_servers =
                 dynamic_mcp_servers.into_iter().map(TryInto::try_into).collect::<Result<Vec<_>, _>>()?;
@@ -438,6 +518,7 @@ mod envoy_conversions {
                 upstream_limits,
                 dynamic_mcp_servers,
                 open_api_tool_sources,
+                skills,
                 tds,
             })
         }
@@ -455,10 +536,7 @@ mod envoy_conversions {
                 max_output_bytes,
                 memory_limit_bytes,
                 engine_artifact_path,
-                toolkits,
             } = arion;
-
-            let toolkits = toolkits.into_iter().map(TryInto::try_into).collect::<Result<Vec<McpToolkit>, _>>()?;
 
             Ok(Self {
                 execution_timeout: execution_timeout
@@ -481,33 +559,48 @@ mod envoy_conversions {
                     Self::default_memory_limit_bytes(),
                 )?,
                 engine_artifact_path: engine_artifact_path.map(Into::into),
-                toolkits,
             })
         }
     }
 
     // Registry validation also covers resources received over TDS.
-    impl TryFrom<ArionToolkit> for McpToolkit {
+    impl TryFrom<ArionSkill> for McpSkill {
         type Error = GenericError;
 
-        fn try_from(toolkit: ArionToolkit) -> Result<Self, Self::Error> {
+        fn try_from(skill: ArionSkill) -> Result<Self, Self::Error> {
+            let ArionSkill { name, skill_md, tools, files, rbac } = skill;
+            let name = if name.is_empty() { None } else { Some(intern_identifier(&name, "Skill.name")?) };
+            let skill_md = required!(skill_md).with_node("Skill.skill_md")?;
+            let bytes = TryInto::<DataSource>::try_into(skill_md)?.to_bytes_blocking()?;
             Ok(Self {
-                name: intern_identifier(&toolkit.name, "Toolkit.name")?,
-                description: toolkit.description.into(),
-                instructions: toolkit.instructions.into(),
-                tools: toolkit.tools.into_iter().map(TryInto::try_into).collect::<Result<Vec<_>, _>>()?,
+                name,
+                skill_md: String::from_utf8(bytes)?.into(),
+                tools: tools.into_iter().map(TryInto::try_into).collect::<Result<Vec<_>, _>>()?,
+                files: files.into_iter().map(TryInto::try_into).collect::<Result<Vec<_>, _>>()?,
+                rbac: rbac.map(TryInto::try_into).transpose()?,
             })
         }
     }
 
-    impl TryFrom<ArionToolkitToolRef> for McpToolkitToolRef {
+    impl TryFrom<ArionSkillToolRef> for McpSkillToolRef {
         type Error = GenericError;
 
-        fn try_from(tool: ArionToolkitToolRef) -> Result<Self, Self::Error> {
+        fn try_from(tool: ArionSkillToolRef) -> Result<Self, Self::Error> {
             Ok(Self {
-                namespace: intern_identifier(&tool.namespace, "ToolkitToolRef.namespace")?,
-                name: intern_identifier(&tool.name, "ToolkitToolRef.name")?,
+                namespace: intern_identifier(&tool.namespace, "SkillToolRef.namespace")?,
+                name: intern_identifier(&tool.name, "SkillToolRef.name")?,
             })
+        }
+    }
+
+    impl TryFrom<ArionSkillFile> for McpSkillFile {
+        type Error = GenericError;
+
+        fn try_from(file: ArionSkillFile) -> Result<Self, Self::Error> {
+            let ArionSkillFile { path, content } = file;
+            let content = required!(content).with_node("SkillFile.content")?;
+            let bytes = TryInto::<DataSource>::try_into(content)?.to_bytes_blocking()?;
+            Ok(Self { path: path.into(), content: String::from_utf8(bytes)?.into() })
         }
     }
 
@@ -587,6 +680,33 @@ mod envoy_conversions {
             let retry_policy = arion.retry_policy.map(TryInto::try_into).transpose().with_node("retry_policy")?;
 
             Ok(Self { authority, timeout, retry_policy })
+        }
+    }
+
+    impl TryFrom<ArionUpstreamCode> for UpstreamCodeConfig {
+        type Error = GenericError;
+
+        fn try_from(arion: ArionUpstreamCode) -> Result<Self, Self::Error> {
+            let language = match arion.language() {
+                arion_upstream_code::Language::Unspecified => {
+                    return Err(GenericError::from_msg("UpstreamCode.language must be specified"));
+                },
+                arion_upstream_code::Language::Javascript => UpstreamCodeLanguage::Javascript,
+                arion_upstream_code::Language::Typescript => UpstreamCodeLanguage::Typescript,
+                arion_upstream_code::Language::Python => UpstreamCodeLanguage::Python,
+                arion_upstream_code::Language::Other => UpstreamCodeLanguage::Other,
+            };
+            let code_shape = match arion.code_shape() {
+                arion_upstream_code::CodeShape::FunctionExpression => UpstreamCodeShape::FunctionExpression,
+                arion_upstream_code::CodeShape::FunctionBody => UpstreamCodeShape::FunctionBody,
+            };
+            let result_format = match arion.result_format() {
+                arion_upstream_code::ResultFormat::Auto => UpstreamCodeResultFormat::Auto,
+                arion_upstream_code::ResultFormat::ArionExecute => UpstreamCodeResultFormat::ArionExecute,
+            };
+            let code_argument =
+                if arion.code_argument.is_empty() { Self::default_code_argument() } else { arion.code_argument.into() };
+            Ok(Self { code_argument, language, code_shape, result_format })
         }
     }
 
@@ -690,10 +810,15 @@ mod envoy_conversions {
                 upstream_backend,
                 rbac,
                 embedding,
+                upstream_code,
                 ..
             } = arion;
             let description = required!(description).with_node("Tool.description")?;
             let backend = required!(upstream_backend)?.try_into()?;
+            let upstream_code = upstream_code.map(TryInto::try_into).transpose()?;
+            if upstream_code.is_some() && !matches!(backend, UpstreamBackend::McpServer { .. }) {
+                return Err(GenericError::from_msg("Tool.upstream_code is only supported with mcp_server_backend"));
+            }
 
             let validate_schema_fn = |schema, name| -> Result<Map<String, Value>, GenericError> {
                 if let Some(schema) = schema {
@@ -712,27 +837,8 @@ mod envoy_conversions {
                 }
             };
 
-            let input_schema = match backend {
-                UpstreamBackend::Rest { .. } => validate_schema_fn(input_schema, "input")?,
-                UpstreamBackend::McpServer { .. } => {
-                    // input_schema is ignored for MCP backends
-                    if input_schema.is_some() {
-                        warn!("input_schema is ignored for MCP backends");
-                    }
-                    Map::new()
-                },
-            };
-
-            let output_schema = match backend {
-                UpstreamBackend::Rest { .. } => validate_schema_fn(output_schema, "output")?,
-                UpstreamBackend::McpServer { .. } => {
-                    // output_schema is ignored for MCP backends
-                    if output_schema.is_some() {
-                        warn!("output_schema is ignored for MCP backends");
-                    }
-                    Map::new()
-                },
-            };
+            let input_schema = validate_schema_fn(input_schema, "input")?;
+            let output_schema = validate_schema_fn(output_schema, "output")?;
 
             let rbac = rbac.map(TryInto::try_into).transpose()?;
             Ok(McpTool {
@@ -745,6 +851,7 @@ mod envoy_conversions {
                 rbac,
                 embedding: EmbeddingVector(embedding),
                 disclosure_mode,
+                upstream_code,
             })
         }
     }
@@ -950,26 +1057,46 @@ mod envoy_conversions {
         }
 
         #[test]
-        fn code_mode_conversion_applies_defaults_and_preserves_toolkits() {
-            let toolkit = ArionToolkit {
-                name: "support".to_owned(),
-                description: "Support workflows".to_owned(),
-                instructions: "Look up the customer first".to_owned(),
-                tools: vec![ArionToolkitToolRef { namespace: "crm".to_owned(), name: "lookup".to_owned() }],
+        fn gateway_conversion_applies_defaults_and_preserves_skills() {
+            let support_skill = ArionSkill {
+                name: "support-flow".to_owned(),
+                skill_md: Some(inline_data_source(
+                    "---\nname: support-flow\ndescription: Support workflows\n---\nLook up the customer first.",
+                )),
+                tools: vec![ArionSkillToolRef { namespace: "crm".to_owned(), name: "lookup".to_owned() }],
+                files: vec![ArionSkillFile {
+                    path: "references/notes.md".to_owned(),
+                    content: Some(inline_data_source("# Notes\nEscalate VIPs.")),
+                }],
+                rbac: None,
             };
-            let code_mode = ArionCodeMode { toolkits: vec![toolkit], ..Default::default() };
-            let parsed: McpGateway =
-                gateway_with_mode(Some(ArionMcpGatewayMode::CodeMode(code_mode))).try_into().unwrap();
+            let audit_skill = ArionSkill {
+                name: String::new(),
+                skill_md: Some(inline_data_source(
+                    "---\nname: billing-audit\ndescription: Audit invoices\nlicense: Apache-2.0\n---\nCheck invoices.",
+                )),
+                tools: Vec::new(),
+                files: Vec::new(),
+                rbac: None,
+            };
+            let mut gw = gateway_with_mode(Some(ArionMcpGatewayMode::CodeMode(ArionCodeMode::default())));
+            gw.skills = vec![support_skill, audit_skill];
+            let parsed: McpGateway = gw.try_into().unwrap();
 
             assert_eq!(parsed.search, McpToolSearch::default());
             let McpGatewayMode::Code(mode) = parsed.mode else { panic!("expected CodeMode") };
-            assert_eq!(mode, McpCodeMode { toolkits: mode.toolkits.clone(), ..McpCodeMode::default() });
-            assert_eq!(mode.toolkits.len(), 1);
-            let toolkit = mode.toolkits.first().expect("one toolkit");
-            assert_eq!(toolkit.name.as_str(), "support");
-            let tool = toolkit.tools.first().expect("one tool");
-            assert_eq!(tool.namespace.as_str(), "crm");
-            assert_eq!(tool.name.as_str(), "lookup");
+            assert_eq!(mode, McpCodeMode::default());
+            assert_eq!(parsed.skills.len(), 2);
+            let first = parsed.skills.first().expect("first skill");
+            assert_eq!(first.name.map(|n| n.as_str()), Some("support-flow"));
+            assert_eq!(first.files.len(), 1);
+            assert_eq!(first.tools.first().map(|t| (t.namespace.as_str(), t.name.as_str())), Some(("crm", "lookup")));
+            let second = parsed.skills.get(1).expect("second skill");
+            assert_eq!(second.name, None);
+            assert_eq!(
+                second.skill_md,
+                "---\nname: billing-audit\ndescription: Audit invoices\nlicense: Apache-2.0\n---\nCheck invoices."
+            );
         }
 
         #[test]

@@ -74,8 +74,9 @@ JWT header, not arbitrary HTTP request headers.
 
 In code mode, each script uses the identity of its `execute` request. Every
 tool call is checked, catalog operations expose only permitted tools, and a
-toolkit is visible only if every member is permitted. A denied script call
-returns an error envelope with `error.code: access_denied`.
+skill is visible only if its own `rbac` (when set) passes and every referenced
+tool is permitted. A denied script call returns an error envelope with
+`error.code: access_denied`.
 
 ## Verify the policy
 

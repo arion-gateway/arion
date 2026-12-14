@@ -98,7 +98,9 @@ The list includes `weather.get_forecast`; its call sends
 the upstream body is returned as text content. Initialization and listing work
 without a running REST backend; a successful call requires one.
 
-The endpoint supports `initialize`, `ping`, `tools/list` and `tools/call`.
+The endpoint supports `initialize`, `ping`, `tools/list`, `tools/call`,
+`resources/list`, `resources/templates/list`, `resources/read`,
+`resources/directory/read`, `skills/list` and `skills/get`.
 Follow-up MCP requests carry the session header. Responses are JSON, although
 clients must accept both JSON and event-stream media types. `DELETE /mcp`
 ends the session; idle sessions expire after five minutes. `GET /mcp` returns
@@ -195,7 +197,9 @@ An upstream `get_pull_request` becomes `repo.get_pull_request`; calls forward
 the original local name. Discovery starts when the registry is used. After
 the cache interval, a later list/search triggers refresh. Failed refreshes
 retain the last good catalog. Without a cache duration, a successful fetch is
-cached indefinitely; failed fetches use a 30-second retry backoff.
+cached indefinitely; failed fetches use a 30-second retry backoff. In code
+mode, the server's `description` appears beside its namespace in the `execute`
+description and in `catalog.namespaces.list()`.
 
 To pin one tool instead, use a static tool with this backend:
 
@@ -208,10 +212,52 @@ mcp_server_backend:
 
 The static tool's local `name` must match the upstream name. For both forms,
 the cluster controls endpoints, TLS, HTTP version and upstream authority.
-Set `StreamableHttp` explicitly; upstream SSE is unsupported. The upstream
-server owns schemas and result shapes; configured static MCP input/output
-schemas are ignored. This checkout uses `cluster`/`path` and
-`disclosure_mode`, where some website examples still use URL-based fields.
+Set `StreamableHttp` explicitly; upstream SSE is unsupported. A static MCP
+tool's configured `input_schema` and `output_schema` are advertised to clients,
+and `input_schema` validates arguments before the call is forwarded. The
+upstream server still owns result shapes: `output_schema` is not enforced for
+MCP backends. This checkout uses `cluster`/`path` and `disclosure_mode`, where
+some website examples still use URL-based fields.
+
+## Skills
+
+Gateways in either mode can publish Agent Skills through the
+`io.modelcontextprotocol/skills` MCP extension (`skills/list`, `skills/get`,
+`resources/list`, `resources/templates/list`, `resources/read` and
+`resources/directory/read`). Add `skills` under the gateway's `typed_config`
+with a standard `SKILL.md` data source:
+
+```yaml
+skills:
+  - skill_md:
+      inline_string: |
+        ---
+        name: open-customer-case
+        description: Find a customer and open a linked support case.
+        ---
+        Find the customer with `crm.find_customer`, then open a case with
+        `support.create_case` using the returned customer ID.
+    tools:
+      - namespace: crm
+        name: find_customer
+      - namespace: support
+        name: create_case
+    files:
+      - path: references/escalation.md
+        content:
+          filename: /etc/arion/skills/open-customer-case/references/escalation.md
+```
+
+Skill names follow `agentskills.io` (`1..=64` lowercase ASCII letters, digits
+and single hyphens) and are served verbatim at `skill://<name>/SKILL.md`, with
+supporting files under `skill://<name>/<path>`. Optional `tools` references
+gate visibility so a skill is only exposed when every referenced tool exists
+and is permitted for the caller; optional `rbac` adds direct authorization on
+the skill itself. Clients that declare
+`extensions["io.modelcontextprotocol/skills"]` in `initialize` discover skills
+via `skills/list` and `skills/get` and read files via `resources/read`. In
+`code_mode`, scripts can also read skills directly through
+`catalog.skills.{list, read}`.
 
 ## Code mode
 
@@ -226,8 +272,8 @@ if (!forecast.ok) return { error: forecast.error.code };
 return forecast.data;
 ```
 
-Scripts discover tools through `catalog.namespaces`, `catalog.tools` and
-`catalog.toolkits`, and call them through `tools`. Calls return an
+Scripts discover tools and skills through `catalog.namespaces`, `catalog.tools`
+and `catalog.skills`, and call tools through `tools`. Calls return an
 `{ ok: true, data }` or `{ ok: false, error }` envelope. The sandbox has no
 direct filesystem, environment or network access. `tool_search` and HTTP
 `/mcp/search` are absent in code mode; use `catalog.tools.search` instead.
@@ -235,11 +281,102 @@ direct filesystem, environment or network access. `tool_search` and HTTP
 Default per-gateway limits include 30 seconds per execution, 100 host calls,
 32 concurrent executions, eight concurrent tool calls per execution, 1 MiB
 output and 64 MiB memory. Process-wide `runtime.codemode` settings cap the pool
-and per-sandbox memory. Optional `code_mode.toolkits` bundle at least two tools
-with composition instructions; a caller sees a toolkit only when every member
-exists and is permitted. See the
+and per-sandbox memory. A caller sees a skill only when its optional `rbac`
+passes and every referenced tool exists and is permitted. See the
 [code-mode guide](https://arion-gateway.dev/docs/mcp-gateway/code-mode/) and
 [SDK reference](https://arion-gateway.dev/reference/sdk/code-mode-sdk-and-limits/).
+
+### Upstream tools that execute code
+
+Upstream MCP servers may expose code-execution tools of their own—such as
+another Arion gateway's `execute` tool or a third-party JavaScript or Python
+runner. Because that code runs on the upstream server, it cannot see the
+calling script's variables. Wrap it in `upstream.code(source, args?)` so the
+gateway formats the code safely and passes JSON-serializable values explicitly
+via `args`:
+
+```typescript
+// JavaScript or TypeScript upstream: pass a function. Inside it, `tools`
+// is the upstream gateway's registry, not this one's.
+const customer = await tools["up.execute"]({
+  code: upstream.code(async (args) => {
+    const found = await tools["crm.find_customer"]({ id: args.id });
+    return found.ok ? found.data : found;
+  }, { id: "cust_42" }),
+});
+
+// Any other language: pass source text through the upstream.raw tag.
+const visits = await tools["analytics.execute"]({
+  code: upstream.code(upstream.raw`
+    rows = await call_tool("visits", {"days": args["days"]})
+    return len(rows)
+  `, { days: 7 }),
+});
+```
+
+- A function may use TypeScript; types are stripped before it is sent. By
+  default the gateway sends `async () => { return await (<fn>)(<args>); }`.
+- String source is sent without function wrapping. With `args`, the gateway by
+  default prepends `args = <Python literal>` on its own line.
+- `upstream.raw` removes common indentation and keeps backslashes verbatim. It
+  rejects `${...}` interpolation; write `` \` `` for a literal backtick and
+  `\${` for a literal `${`.
+- A tool call accepts at most one `upstream.code(...)` argument. A bare
+  function argument is rejected with `invalid_input`.
+
+This works on any MCP-backed tool with no configuration; REST tools reject
+it. The result's `data` is the upstream's structured content, or its text
+parsed as JSON, or the text itself.
+
+To configure a pinned tool's dialect, add `upstream_code` to a static tool
+with an `mcp_server_backend`:
+
+```yaml
+tools:
+  - namespace: analytics
+    name: execute
+    description: Run Python against the analytics tools.
+    mcp_server_backend:
+      transport: StreamableHttp
+      cluster: analytics_mcp
+      path: /mcp
+    upstream_code:
+      language: PYTHON
+```
+
+- `language` is required: `JAVASCRIPT`, `TYPESCRIPT`, `PYTHON` or `OTHER`.
+  Functions are accepted only for the first two.
+- `code_argument` names the argument that carries the source and defaults to
+  `code`. `upstream.code(...)` under any other argument is rejected.
+- `code_shape` is `FUNCTION_EXPRESSION` (default) or `FUNCTION_BODY`, which
+  sends `return await (<fn>)(<args>);` instead.
+- `result_format` is `AUTO` (default) or `ARION_EXECUTE`, which unwraps another
+  Arion gateway's result: `data` is the upstream script's return value, and
+  `meta.logs` and `meta.toolCalls` carry its logs and tool-call records.
+
+When `upstream_code` is configured, `args` with source text binds as
+`args = ...` for `PYTHON` and `const args = ...;` for `JAVASCRIPT` or
+`TYPESCRIPT` with `FUNCTION_BODY`. Other combinations reject `args`; pass a
+function or native tool arguments instead.
+
+An Arion gateway in code mode marks its own `execute` tool with
+`_meta["arion/codeMode"]: true`. A gateway discovering it through
+`dynamic_mcp_servers` applies `TYPESCRIPT`, `FUNCTION_BODY` and `ARION_EXECUTE`
+automatically.
+
+Configured and self-marked tools carry
+`upstreamCode: { language, codeArgument }` in `catalog.tools` results and are
+listed per namespace as `upstreamCodeTools` in `catalog.namespaces.list()`. The
+`execute` description marks them too:
+
+```text
+- up — Upstream billing gateway. [upstream code: execute (typescript)]
+```
+
+This gateway authorizes and records only the outer call. What the upstream
+code calls is governed by the upstream server. When you control the upstream,
+federating its tools-mode endpoint or OpenAPI document keeps RBAC and telemetry
+per tool.
 
 ## Authorization and dynamic updates
 
@@ -250,7 +387,7 @@ static tool or applied to every tool from a dynamic server or OpenAPI source.
 
 With an xDS control plane, add `tds: { config_name: main }` under the gateway's
 `typed_config`. Delta TDS delivers `Tool`, `OpenApiToolSource`,
-`DynamicMcpServer` and code-mode `Toolkit` resources. Resource IDs are
+`DynamicMcpServer` and `Skill` resources. Resource IDs are
 `<server_info.name>/<config_name>/<resource_name>`; for a tool, the resource
 name is its qualified name. Neither scope component may contain `/`, and
 TDS-enabled gateway server names must be unique per process. See

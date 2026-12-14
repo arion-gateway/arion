@@ -20,9 +20,9 @@ use std::time::Duration;
 use arion_data_plane_api::envoy_data_plane_api::{
     arion::extensions::filters::http::mcp::mcp_gateway::v3::{
         CodeMode, DisclosureMode, DynamicMcpServer, HttpUpstreamPolicy, JwtClaimMatcher, JwtHeaderMatcher, McpGateway,
-        McpServerBackend, OpenApiToolSource, Permission, QueryParam, RemoteEmbeddings, RestBackend, ServerInfo,
-        TdsSpecifier, Tool, ToolRbac, ToolSearch, Toolkit, ToolkitToolRef, ToolsMode, mcp_gateway, mcp_server_backend,
-        permission::PermissionType, rest_backend, tool, tool_rbac,
+        McpServerBackend, OpenApiToolSource, Permission, QueryParam, RemoteEmbeddings, RestBackend, ServerInfo, Skill,
+        SkillFile, SkillToolRef, TdsSpecifier, Tool, ToolRbac, ToolSearch, ToolsMode, UpstreamCode, mcp_gateway,
+        mcp_server_backend, permission::PermissionType, rest_backend, tool, tool_rbac, upstream_code,
     },
     envoy::{
         config::core::v3::{DataSource, data_source::Specifier},
@@ -53,7 +53,7 @@ pub const MCP_GATEWAY_TYPE_URL: &str =
 pub const MCP_TOOL_TYPE_URL: &str = "type.googleapis.com/arion.extensions.filters.http.mcp.mcp_gateway.v3.Tool";
 pub const MCP_DYNAMIC_SERVER_TYPE_URL: &str =
     "type.googleapis.com/arion.extensions.filters.http.mcp.mcp_gateway.v3.DynamicMcpServer";
-pub const MCP_TOOLKIT_TYPE_URL: &str = "type.googleapis.com/arion.extensions.filters.http.mcp.mcp_gateway.v3.Toolkit";
+pub const MCP_SKILL_TYPE_URL: &str = "type.googleapis.com/arion.extensions.filters.http.mcp.mcp_gateway.v3.Skill";
 pub const MCP_OPEN_API_SOURCE_TYPE_URL: &str =
     "type.googleapis.com/arion.extensions.filters.http.mcp.mcp_gateway.v3.OpenApiToolSource";
 
@@ -137,6 +137,22 @@ impl McpGatewayBuilder {
     #[must_use]
     pub fn open_api_tool_source(mut self, source: impl Into<OpenApiToolSource>) -> Self {
         self.proto.open_api_tool_sources.push(source.into());
+        self
+    }
+
+    #[must_use]
+    pub fn skill(mut self, skill: impl Into<Skill>) -> Self {
+        self.proto.skills.push(skill.into());
+        self
+    }
+
+    #[must_use]
+    pub fn skills<I, S>(mut self, skills: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<Skill>,
+    {
+        self.proto.skills.extend(skills.into_iter().map(Into::into));
         self
     }
 
@@ -240,6 +256,12 @@ impl McpToolBuilder {
     }
 
     #[must_use]
+    pub fn upstream_code(mut self, code: impl Into<UpstreamCode>) -> Self {
+        self.proto.upstream_code = Some(code.into());
+        self
+    }
+
+    #[must_use]
     pub fn with_proto<F: FnOnce(&mut Tool)>(mut self, f: F) -> Self {
         f(&mut self.proto);
         self
@@ -332,6 +354,29 @@ impl McpRestBackendBuilder {
 
 impl From<McpRestBackendBuilder> for RestBackend {
     fn from(builder: McpRestBackendBuilder) -> Self {
+        builder.build()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpstreamCodeBuilder {
+    proto: UpstreamCode,
+}
+
+impl UpstreamCodeBuilder {
+    #[must_use]
+    pub fn new(language: upstream_code::Language) -> Self {
+        Self { proto: UpstreamCode { language: language.into(), ..Default::default() } }
+    }
+
+    #[must_use]
+    pub fn build(self) -> UpstreamCode {
+        self.proto
+    }
+}
+
+impl From<UpstreamCodeBuilder> for UpstreamCode {
+    fn from(builder: UpstreamCodeBuilder) -> Self {
         builder.build()
     }
 }
@@ -557,22 +602,6 @@ impl McpCodeModeBuilder {
     }
 
     #[must_use]
-    pub fn toolkit(mut self, toolkit: impl Into<Toolkit>) -> Self {
-        self.proto.toolkits.push(toolkit.into());
-        self
-    }
-
-    #[must_use]
-    pub fn toolkits<I, T>(mut self, toolkits: I) -> Self
-    where
-        I: IntoIterator<Item = T>,
-        T: Into<Toolkit>,
-    {
-        self.proto.toolkits.extend(toolkits.into_iter().map(Into::into));
-        self
-    }
-
-    #[must_use]
     pub fn with_proto<F: FnOnce(&mut CodeMode)>(mut self, f: F) -> Self {
         f(&mut self.proto);
         self
@@ -591,37 +620,56 @@ impl From<McpCodeModeBuilder> for CodeMode {
 }
 
 #[derive(Debug, Clone)]
-pub struct McpToolkitBuilder {
-    proto: Toolkit,
+pub struct McpSkillBuilder {
+    proto: Skill,
 }
 
-impl McpToolkitBuilder {
+impl McpSkillBuilder {
     #[must_use]
-    pub fn new(name: impl Into<String>, description: impl Into<String>, instructions: impl Into<String>) -> Self {
+    pub fn new(skill_md: impl Into<DataSource>) -> Self {
         Self {
-            proto: Toolkit {
-                name: name.into(),
-                description: description.into(),
-                instructions: instructions.into(),
+            proto: Skill {
+                name: String::new(),
+                skill_md: Some(skill_md.into()),
                 tools: Vec::new(),
+                files: Vec::new(),
+                rbac: None,
             },
         }
     }
 
     #[must_use]
-    pub fn tool(mut self, namespace: impl Into<String>, name: impl Into<String>) -> Self {
-        self.proto.tools.push(ToolkitToolRef { namespace: namespace.into(), name: name.into() });
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.proto.name = name.into();
         self
     }
 
     #[must_use]
-    pub fn build(self) -> Toolkit {
+    pub fn tool(mut self, namespace: impl Into<String>, name: impl Into<String>) -> Self {
+        self.proto.tools.push(SkillToolRef { namespace: namespace.into(), name: name.into() });
+        self
+    }
+
+    #[must_use]
+    pub fn file(mut self, path: impl Into<String>, content: impl Into<DataSource>) -> Self {
+        self.proto.files.push(SkillFile { path: path.into(), content: Some(content.into()) });
+        self
+    }
+
+    #[must_use]
+    pub fn rbac(mut self, rbac: impl Into<ToolRbac>) -> Self {
+        self.proto.rbac = Some(rbac.into());
+        self
+    }
+
+    #[must_use]
+    pub fn build(self) -> Skill {
         self.proto
     }
 }
 
-impl From<McpToolkitBuilder> for Toolkit {
-    fn from(builder: McpToolkitBuilder) -> Self {
+impl From<McpSkillBuilder> for Skill {
+    fn from(builder: McpSkillBuilder) -> Self {
         builder.build()
     }
 }
@@ -910,7 +958,7 @@ pub fn mcp_open_api_source_xds_resource(resource_id: impl Into<String>, source: 
 }
 
 #[must_use]
-pub fn mcp_toolkit_xds_resource(resource_id: impl Into<String>, toolkit: &Toolkit) -> XdsResource {
-    let any = Any { type_url: MCP_TOOLKIT_TYPE_URL.to_owned(), value: toolkit.encode_to_vec() };
+pub fn mcp_skill_xds_resource(resource_id: impl Into<String>, skill: &Skill) -> XdsResource {
+    let any = Any { type_url: MCP_SKILL_TYPE_URL.to_owned(), value: skill.encode_to_vec() };
     XdsResource { name: resource_id.into(), resource: Some(any), ..Default::default() }
 }

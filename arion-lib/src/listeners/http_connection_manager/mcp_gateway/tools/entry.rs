@@ -18,7 +18,8 @@ use std::{borrow::Cow, sync::Arc as StdArc, time::Duration};
 
 use arion_configuration::config::network_filters::{
     http_connection_manager::http_filters::mcp_gateway::{
-        DisclosureMode, McpRbacPermission, McpTool, McpToolRbac, UpstreamBackend, UpstreamLimits,
+        DisclosureMode, McpRbacPermission, McpTool, McpToolRbac, UpstreamBackend, UpstreamCodeConfig,
+        UpstreamCodeLanguage, UpstreamLimits,
     },
     network_rbac::Action,
 };
@@ -78,6 +79,21 @@ pub struct ToolEntry {
     pub embedding: arc_swap::ArcSwapOption<Vec<f32>>,
     pub tool: Tool,
     pub(super) tool_name_attr: StringValue,
+    pub upstream_code: Option<UpstreamCodeConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamCodeSummary {
+    pub language: UpstreamCodeLanguage,
+    pub code_argument: SmolStr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamCodeToolRef {
+    pub name: SmolStr,
+    pub language: UpstreamCodeLanguage,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,6 +103,8 @@ pub struct CompactToolDefinition {
     pub name: SmolStr,
     pub qualified_name: String,
     pub description: SmolStr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_code: Option<UpstreamCodeSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,6 +116,8 @@ pub struct ToolDefinition {
     pub description: SmolStr,
     pub input_schema: Map<String, Value>,
     pub output_schema: Map<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_code: Option<UpstreamCodeSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,6 +125,10 @@ pub struct ToolDefinition {
 pub struct NamespaceSummary {
     pub namespace: SmolStr,
     pub tool_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<SmolStr>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub upstream_code_tools: Vec<UpstreamCodeToolRef>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,12 +149,24 @@ impl ToolEntry {
         self.rbac.as_ref().is_none_or(|rbac| rbac.is_permitted(req_ext))
     }
 
+    #[inline]
+    pub fn is_mcp_server(&self) -> bool {
+        matches!(self.backend, ToolBackend::McpServer(_))
+    }
+
+    pub fn upstream_code_summary(&self) -> Option<UpstreamCodeSummary> {
+        self.upstream_code
+            .as_ref()
+            .map(|uc| UpstreamCodeSummary { language: uc.language, code_argument: uc.code_argument.clone() })
+    }
+
     pub fn compact(&self) -> CompactToolDefinition {
         CompactToolDefinition {
             namespace: self.id.namespace.clone(),
             name: self.id.name.clone(),
             qualified_name: self.id.qualified_name(),
             description: self.description.clone(),
+            upstream_code: self.upstream_code_summary(),
         }
     }
 
@@ -142,6 +178,7 @@ impl ToolEntry {
             description: self.description.clone(),
             input_schema: self.input_schema.clone(),
             output_schema: self.output_schema.clone(),
+            upstream_code: self.upstream_code_summary(),
         }
     }
 
@@ -174,7 +211,17 @@ pub(super) fn build_tool_entry(
     upstream_limits: &UpstreamLimits,
 ) -> Result<ToolEntry, ToolBuilderError> {
     let id = ToolId::from_tool(&tool_conf)?;
-    let McpTool { description, input_schema, output_schema, backend, rbac, embedding, disclosure_mode, .. } = tool_conf;
+    let McpTool {
+        description,
+        input_schema,
+        output_schema,
+        backend,
+        rbac,
+        embedding,
+        disclosure_mode,
+        upstream_code,
+        ..
+    } = tool_conf;
     let rbac = rbac.as_ref().map(convert_config_rbac_to_runtime);
     let input_schema_validator = if input_schema.is_empty() {
         None
@@ -260,6 +307,7 @@ pub(super) fn build_tool_entry(
         embedding,
         tool,
         tool_name_attr,
+        upstream_code,
     })
 }
 
@@ -290,7 +338,7 @@ pub(crate) fn catalog_page<T>(
 }
 
 /// Convert configuration RBAC to runtime RBAC
-pub(super) fn convert_config_rbac_to_runtime(config_rbac: &McpToolRbac) -> ToolRbac {
+pub(crate) fn convert_config_rbac_to_runtime(config_rbac: &McpToolRbac) -> ToolRbac {
     let action = match config_rbac.action {
         Action::Allow => RbacAction::Allow,
         Action::Deny => RbacAction::Deny,

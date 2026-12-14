@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use arion_configuration::config::network_filters::http_connection_manager::http_filters::mcp_gateway::{
-    DynamicMcpServer, EmbeddingVector, McpBackendTransportUpstream, McpTool, UpstreamBackend,
+    DynamicMcpServer, EmbeddingVector, McpBackendTransportUpstream, McpTool, UpstreamBackend, UpstreamCodeConfig,
 };
 use atomic_time::AtomicInstant;
 #[cfg(test)]
@@ -33,7 +33,7 @@ use smol_str::SmolStr;
 use tracing::{debug, info, warn};
 
 use super::{
-    ToolEntry, ToolId, ToolSource, ToolsRegistry,
+    ARION_CODEMODE_META_KEY, ToolEntry, ToolId, ToolSource, ToolsRegistry,
     entry::{build_tool_entry, convert_config_rbac_to_runtime},
     errors::ListToolsError,
     rest::DEFAULT_USER_AGENT,
@@ -220,6 +220,8 @@ impl ToolsRegistry {
             let description = tool.description.as_deref().unwrap_or_default().into();
             let input_schema = tool.input_schema.as_ref().clone();
             let output_schema = tool.output_schema.as_deref().cloned().unwrap_or_default();
+            let is_arion_codemode = tool.meta.as_ref().and_then(|meta| meta.0.get(ARION_CODEMODE_META_KEY))
+                == Some(&serde_json::Value::Bool(true));
             let conf = McpTool {
                 namespace,
                 name: upstream_tool_name.clone(),
@@ -234,6 +236,7 @@ impl ToolsRegistry {
                 rbac: server.conf.rbac.clone(),
                 embedding: EmbeddingVector::default(),
                 disclosure_mode: server.conf.disclosure_mode,
+                upstream_code: is_arion_codemode.then(UpstreamCodeConfig::arion_execute),
             };
             let id = ToolId::from_tool(&conf).map_err(|error| ListToolsError::InvalidSnapshot(error.to_string()))?;
             if !ids.insert(id.clone()) {

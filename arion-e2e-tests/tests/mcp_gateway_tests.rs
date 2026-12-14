@@ -40,7 +40,8 @@ use arion_data_plane_api::envoy_data_plane_api::{
 };
 use arion_e2e_tests::config_builder::{
     ClusterBuilder, EndpointBuilder, McpGatewayBuilder, McpGatewayHttpConfigBuilder, McpOpenApiToolSourceBuilder,
-    McpRestBackendBuilder, McpServerBackendBuilder, McpToolBuilder, McpToolRbacBuilder, inline_string_data_source,
+    McpRestBackendBuilder, McpServerBackendBuilder, McpSkillBuilder, McpToolBuilder, McpToolRbacBuilder,
+    inline_string_data_source,
 };
 use arion_e2e_tests::{
     ArionInstance, CallToolResult, JwtKeyPair, McpJsonRpcRequest, McpTestClient, MockMcpServer, PreConfiguredResponse,
@@ -1139,6 +1140,90 @@ async fn test_mcp_gateway_open_api_source_derives_and_invokes_tools() {
     let body = request.body_str().expect("Request has no body");
     let body_json: serde_json::Value = serde_json::from_str(body).expect("Invalid JSON body");
     assert_eq!(body_json, json!({"name": "Rex"}), "the body argument is serialized as the JSON request body");
+
+    arion.shutdown();
+    let _ = std::fs::remove_file(&config_path);
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mcp_gateway_tools_mode_skills_extension() {
+    const ORDER_REFUND_MD: &str = "---\nname: order-refund\ndescription: Verify an order and issue a refund.\nlicense: Apache-2.0\n---\n# Order Refund\n1. Fetch order with `test.get_order`.\n2. Issue refund with `test.refund_order`.";
+    const ADMIN_AUDIT_MD: &str =
+        "---\nname: admin-audit\ndescription: Internal admin audit checklist.\n---\nAudit all refunds.";
+
+    let backend = TestBackend::start().await.expect("Failed to start test backend");
+    backend.set_default_response(PreConfiguredResponse::with_body(r#"{"status": "ok"}"#)).await;
+
+    let get_order = rest_tool("get_order", "Fetch an order", "orders_cluster", "GET", "/orders");
+    let refund_order = rest_tool("refund_order", "Refund an order", "orders_cluster", "POST", "/refunds");
+    let public_skill = McpSkillBuilder::new(inline_string_data_source(ORDER_REFUND_MD))
+        .tool(TEST_TOOL_NAMESPACE, "get_order")
+        .tool(TEST_TOOL_NAMESPACE, "refund_order")
+        .file("references/policy.md", inline_string_data_source("Refunds allowed within 30 days."))
+        .build();
+    let restricted_skill = McpSkillBuilder::new(inline_string_data_source(ADMIN_AUDIT_MD))
+        .rbac(McpToolRbacBuilder::allow().jwt_claim("role", "admin"))
+        .build();
+
+    let gateway = McpGatewayBuilder::new(SERVER_NAME, SERVER_VERSION)
+        .tools(vec![get_order, refund_order])
+        .skills([public_skill, restricted_skill]);
+    let bootstrap = McpGatewayHttpConfigBuilder::new(gateway).build_bootstrap(vec![
+        ClusterBuilder::new("orders_cluster").endpoint(EndpointBuilder::from_socket_addr(backend.addr())),
+    ]);
+
+    let config_path = bootstrap.build_to_temp().expect("Failed to build config");
+    let arion = ArionInstance::spawn_auto_port(&config_path, "http", SpawnOptions::default())
+        .await
+        .expect("Failed to spawn Arion");
+    let mut client = McpTestClient::new(arion.listener_addr().unwrap());
+
+    let init = client.initialize_with_skills().await.expect("Failed to initialize with skills");
+    assert_eq!(init["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]["directoryRead"], json!(true));
+    assert!(init["capabilities"]["resources"].is_object());
+    assert!(init["capabilities"]["resources"]["listChanged"].is_null());
+
+    let skills_list = client.call_method("skills/list", json!({})).await.expect("skills/list failed");
+    assert_eq!(skills_list["skills"].as_array().map(Vec::len), Some(1));
+    assert_eq!(skills_list["skills"][0]["uri"], json!("skill://order-refund/SKILL.md"));
+
+    let skill_get = client.call_method("skills/get", json!({"uri": "skill://order-refund/SKILL.md"})).await.unwrap();
+    assert_eq!(skill_get["skill"]["frontmatter"]["name"], json!("order-refund"));
+    assert_eq!(skill_get["skill"]["frontmatter"]["license"], json!("Apache-2.0"));
+
+    let read_md = client.call_method("resources/read", json!({"uri": "skill://order-refund/SKILL.md"})).await.unwrap();
+    assert_eq!(read_md["contents"][0]["text"], json!(ORDER_REFUND_MD));
+    let read_ref = client
+        .call_method("resources/read", json!({"uri": "skill://order-refund/references/policy.md"}))
+        .await
+        .unwrap();
+    assert_eq!(read_ref["contents"][0]["text"], json!("Refunds allowed within 30 days."));
+
+    let dir_read =
+        client.call_method("resources/directory/read", json!({"uri": "skill://order-refund"})).await.unwrap();
+    let dir_uris: Vec<&str> =
+        dir_read["resources"].as_array().unwrap().iter().filter_map(|e| e["uri"].as_str()).collect();
+    assert!(
+        dir_uris.contains(&"skill://order-refund/SKILL.md") && dir_uris.contains(&"skill://order-refund/references")
+    );
+
+    assert_eq!(client.call_method("resources/list", json!({})).await.unwrap()["resources"], json!([]));
+    assert_eq!(
+        client.call_method("resources/templates/list", json!({})).await.unwrap()["resourceTemplates"],
+        json!([])
+    );
+
+    let err = client.call_method("skills/get", json!({"uri": "skill://admin-audit/SKILL.md"})).await.unwrap_err();
+    assert!(err.to_string().contains("-32602"), "expected -32602, got: {err}");
+    let err = client
+        .call_method("resources/directory/read", json!({"uri": "skill://order-refund/missing"}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("-32602"), "expected -32602, got: {err}");
+    let err =
+        client.call_method("resources/read", json!({"uri": "skill://order-refund/missing.md"})).await.unwrap_err();
+    assert!(err.to_string().contains("-32002"), "expected -32002, got: {err}");
 
     arion.shutdown();
     let _ = std::fs::remove_file(&config_path);

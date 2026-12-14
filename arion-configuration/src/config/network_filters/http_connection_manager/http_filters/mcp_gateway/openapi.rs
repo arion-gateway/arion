@@ -259,6 +259,7 @@ fn build_tool(
         rbac: params.rbac.clone(),
         embedding: EmbeddingVector::default(),
         disclosure_mode: params.disclosure_mode,
+        upstream_code: None,
     })
 }
 

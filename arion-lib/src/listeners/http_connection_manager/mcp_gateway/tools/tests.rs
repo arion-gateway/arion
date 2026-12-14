@@ -51,6 +51,7 @@ fn create_test_tool_with_schemas(
         rbac: None,
         embedding: EmbeddingVector::default(),
         disclosure_mode: DisclosureMode::Progressive,
+        upstream_code: None,
     }
 }
 
@@ -196,6 +197,7 @@ async fn failed_dynamic_refresh_retains_previous_tools() {
         rbac: None,
         embedding: EmbeddingVector::default(),
         disclosure_mode: DisclosureMode::Progressive,
+        upstream_code: None,
     };
     let entry =
         build_tool_entry(conf, ToolSource::Dynamic { upstream_tool_name: "alpha".into() }, &UpstreamLimits::default())
@@ -651,6 +653,7 @@ fn test_remove_dynamic_server_evicts_its_tools() {
             rbac: None,
             embedding: EmbeddingVector::default(),
             disclosure_mode: DisclosureMode::Progressive,
+            upstream_code: None,
         };
         let entry = build_tool_entry(
             conf,

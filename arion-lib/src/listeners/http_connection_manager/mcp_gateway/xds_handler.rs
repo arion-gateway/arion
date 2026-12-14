@@ -20,13 +20,12 @@ use std::{
 use arion_configuration::config::{
     common::GenericError,
     network_filters::http_connection_manager::http_filters::mcp_gateway::{
-        DynamicMcpServer, McpOpenApiToolSource, McpTool,
+        DynamicMcpServer, McpOpenApiToolSource, McpSkill, McpTool,
     },
 };
-#[cfg(feature = "codemode")]
-use arion_data_plane_api::envoy_data_plane_api::arion::extensions::filters::http::mcp::mcp_gateway::v3::Toolkit as ArionToolkit;
 use arion_data_plane_api::envoy_data_plane_api::arion::extensions::filters::http::mcp::mcp_gateway::v3::{
-    DynamicMcpServer as ArionDynamicMcpServer, OpenApiToolSource as ArionOpenApiToolSource, Tool as ArionTool,
+    DynamicMcpServer as ArionDynamicMcpServer, OpenApiToolSource as ArionOpenApiToolSource, Skill as ArionSkill,
+    Tool as ArionTool,
 };
 use arion_xds::xds::{
     client::DeltaDiscoverySubscriptionManager,
@@ -38,36 +37,28 @@ use prost::Message;
 use smol_str::SmolStr;
 use tracing::{debug, warn};
 
-#[cfg(feature = "codemode")]
-use super::codemode::ToolkitRegistry;
-use super::tools::ToolsRegistry;
-#[cfg(feature = "codemode")]
-use arion_configuration::config::network_filters::http_connection_manager::http_filters::mcp_gateway::McpToolkit;
+use super::{skills::SkillRegistry, tools::ToolsRegistry};
 
 pub const MCP_TOOL_TYPE_URL: &str = "type.googleapis.com/arion.extensions.filters.http.mcp.mcp_gateway.v3.Tool";
 pub const MCP_DYNAMIC_SERVER_TYPE_URL: &str =
     "type.googleapis.com/arion.extensions.filters.http.mcp.mcp_gateway.v3.DynamicMcpServer";
-pub const MCP_TOOLKIT_TYPE_URL: &str = "type.googleapis.com/arion.extensions.filters.http.mcp.mcp_gateway.v3.Toolkit";
+pub const MCP_SKILL_TYPE_URL: &str = "type.googleapis.com/arion.extensions.filters.http.mcp.mcp_gateway.v3.Skill";
 pub const MCP_OPEN_API_SOURCE_TYPE_URL: &str =
     "type.googleapis.com/arion.extensions.filters.http.mcp.mcp_gateway.v3.OpenApiToolSource";
 
 const SUPPORTED_TYPE_URLS: &[&str] =
-    &[MCP_TOOL_TYPE_URL, MCP_DYNAMIC_SERVER_TYPE_URL, MCP_TOOLKIT_TYPE_URL, MCP_OPEN_API_SOURCE_TYPE_URL];
+    &[MCP_TOOL_TYPE_URL, MCP_DYNAMIC_SERVER_TYPE_URL, MCP_SKILL_TYPE_URL, MCP_OPEN_API_SOURCE_TYPE_URL];
 
 #[derive(Clone, Debug)]
 struct RegistrySubscription {
     tools: Weak<ToolsRegistry>,
-    #[cfg(feature = "codemode")]
-    toolkits: Option<Weak<ToolkitRegistry>>,
+    skills: Weak<SkillRegistry>,
 }
 
+#[cfg(test)]
 impl From<&StdArc<ToolsRegistry>> for RegistrySubscription {
     fn from(tools: &StdArc<ToolsRegistry>) -> Self {
-        Self {
-            tools: StdArc::downgrade(tools),
-            #[cfg(feature = "codemode")]
-            toolkits: None,
-        }
+        Self { tools: StdArc::downgrade(tools), skills: Weak::new() }
     }
 }
 
@@ -90,16 +81,8 @@ pub fn get_mcp_xds_handler() -> Option<&'static StdArc<McpXdsHandler>> {
     MCP_XDS_HANDLER.get()
 }
 
-pub fn subscribe_for_updates(
-    scope: SmolStr,
-    registry: &StdArc<ToolsRegistry>,
-    #[cfg(feature = "codemode")] toolkits: Option<&StdArc<ToolkitRegistry>>,
-) {
-    let subscription = RegistrySubscription {
-        tools: StdArc::downgrade(registry),
-        #[cfg(feature = "codemode")]
-        toolkits: toolkits.map(StdArc::downgrade),
-    };
+pub fn subscribe_for_updates(scope: SmolStr, registry: &StdArc<ToolsRegistry>, skills: &StdArc<SkillRegistry>) {
+    let subscription = RegistrySubscription { tools: StdArc::downgrade(registry), skills: StdArc::downgrade(skills) };
     if let Some(handler) = get_mcp_xds_handler() {
         handler.register(scope, subscription);
     } else {
@@ -348,29 +331,30 @@ impl XdsExtensionHandler for McpXdsHandler {
                     }
                     debug!(target: "mcp_gateway", "xDS: added/updated OpenAPI namespace '{name}' with {} tools in scope '{scope}' ({} registries)", source.tools.len(), subscriptions.len());
                 },
-                MCP_TOOLKIT_TYPE_URL => {
-                    #[cfg(feature = "codemode")]
-                    {
-                        let registries = subscriptions
-                            .iter()
-                            .filter_map(|subscription| subscription.toolkits.as_ref())
-                            .filter_map(Weak::upgrade)
-                            .collect::<Vec<_>>();
-                        if registries.is_empty() {
-                            debug!(target: "mcp_gateway", "xDS: ignoring Toolkit '{name}' for non-CodeMode scope '{scope}'");
-                            return Ok(());
-                        }
-                        let mut proto = decode_proto::<ArionToolkit>(&payload, "MCP Toolkit")?;
-                        if proto.name != name {
-                            name.clone_into(&mut proto.name);
-                        }
-                        let toolkit: McpToolkit = convert(proto, "MCP Toolkit")?;
-                        for registry in registries {
-                            registry.add(toolkit.clone()).map_err(|error| {
-                                XdsExtensionError::HandlerError(format!("Failed to add toolkit '{name}': {error}"))
-                            })?;
-                        }
+                MCP_SKILL_TYPE_URL => {
+                    let registries = subscriptions
+                        .iter()
+                        .filter_map(|subscription| subscription.skills.upgrade())
+                        .collect::<Vec<_>>();
+                    if registries.is_empty() {
+                        return Ok(());
                     }
+                    let mut proto = decode_proto::<ArionSkill>(&payload, "MCP Skill")?;
+                    if !proto.name.is_empty() && proto.name != name {
+                        warn!(
+                            target: "mcp_gateway",
+                            "xDS: Skill payload name '{}' does not match resource name '{name}' in scope '{scope}'; using resource name",
+                            proto.name,
+                        );
+                    }
+                    name.clone_into(&mut proto.name);
+                    let skill: McpSkill = convert(proto, "MCP Skill")?;
+                    for registry in registries {
+                        registry.add(skill.clone()).map_err(|error| {
+                            XdsExtensionError::HandlerError(format!("Failed to add skill '{name}': {error}"))
+                        })?;
+                    }
+                    debug!(target: "mcp_gateway", "xDS: added/updated skill '{name}' in scope '{scope}'");
                 },
                 other => {
                     return Err(XdsExtensionError::HandlerError(format!("unsupported type_url: {other}")));
@@ -434,13 +418,8 @@ impl XdsExtensionHandler for McpXdsHandler {
                         warn!(target: "mcp_gateway", "xDS: OpenAPI tool source '{name}' not found in scope '{scope}' for removal");
                     }
                 },
-                MCP_TOOLKIT_TYPE_URL => {
-                    #[cfg(feature = "codemode")]
-                    for registry in subscriptions
-                        .iter()
-                        .filter_map(|subscription| subscription.toolkits.as_ref())
-                        .filter_map(Weak::upgrade)
-                    {
+                MCP_SKILL_TYPE_URL => {
+                    for registry in subscriptions.iter().filter_map(|subscription| subscription.skills.upgrade()) {
                         registry.remove(name);
                     }
                 },
@@ -516,21 +495,29 @@ mod tests {
             rbac: None,
             embedding: Vec::new(),
             disclosure_mode: 0,
+            upstream_code: None,
         }
     }
 
-    #[cfg(feature = "codemode")]
-    fn toolkit_proto(description: &str) -> ArionToolkit {
-        use arion_data_plane_api::envoy_data_plane_api::arion::extensions::filters::http::mcp::mcp_gateway::v3::ToolkitToolRef;
+    fn skill_proto(description: &str) -> ArionSkill {
+        use arion_data_plane_api::envoy_data_plane_api::{
+            arion::extensions::filters::http::mcp::mcp_gateway::v3::SkillToolRef,
+            envoy::config::core::v3::{DataSource, data_source},
+        };
 
-        ArionToolkit {
+        let skill_md = format!("---\nname: support\ndescription: {description}\n---\nUse both support tools.");
+        ArionSkill {
             name: "support".to_owned(),
-            description: description.to_owned(),
-            instructions: "Use both support tools.".to_owned(),
+            skill_md: Some(DataSource {
+                specifier: Some(data_source::Specifier::InlineString(skill_md)),
+                ..Default::default()
+            }),
             tools: vec![
-                ToolkitToolRef { namespace: "test".to_owned(), name: "one".to_owned() },
-                ToolkitToolRef { namespace: "test".to_owned(), name: "two".to_owned() },
+                SkillToolRef { namespace: "test".to_owned(), name: "one".to_owned() },
+                SkillToolRef { namespace: "test".to_owned(), name: "two".to_owned() },
             ],
+            files: Vec::new(),
+            rbac: None,
         }
     }
 
@@ -717,43 +704,30 @@ mod tests {
         assert!(entry.embedding.load_full().is_none(), "tool should remain unembedded after embeddings failure");
     }
 
-    #[cfg(feature = "codemode")]
     #[tokio::test]
-    async fn toolkit_update_replaces_static_entry_and_remove_has_no_fallback() {
-        use crate::listeners::http_connection_manager::mcp_gateway::codemode::ToolkitRegistry;
-
+    async fn skill_update_replaces_static_entry_and_remove_has_no_fallback() {
         let handler = stub_handler();
         let tools = empty_registry();
         for name in ["one", "two"] {
             let tool: McpTool = rest_tool_proto(name).try_into().unwrap();
             tools.add_tool(tool).unwrap();
         }
-        let static_toolkit: McpToolkit = toolkit_proto("static description").try_into().unwrap();
-        let toolkits = StdArc::new(ToolkitRegistry::with_config(vec![static_toolkit]).unwrap());
+        let static_skill: McpSkill = skill_proto("static description").try_into().unwrap();
+        let skills = StdArc::new(SkillRegistry::with_config(StdArc::clone(&tools), vec![static_skill]).unwrap());
         handler.register(
             "srv/cfg".into(),
-            RegistrySubscription { tools: StdArc::downgrade(&tools), toolkits: Some(StdArc::downgrade(&toolkits)) },
+            RegistrySubscription { tools: StdArc::downgrade(&tools), skills: StdArc::downgrade(&skills) },
         );
 
         handler
-            .handle_update(MCP_TOOLKIT_TYPE_URL, "srv/cfg/support", &toolkit_proto("live description").encode_to_vec())
+            .handle_update(MCP_SKILL_TYPE_URL, "srv/cfg/support", &skill_proto("live description").encode_to_vec())
             .await
             .unwrap();
-        let updated = toolkits.get(&tools, &http::Extensions::new(), "support").unwrap();
-        assert_eq!(updated.description, "live description");
+        let updated = skills.mcp_get(&http::Extensions::new(), "skill://support/SKILL.md").unwrap().skill;
+        assert_eq!(updated.frontmatter.get("description"), Some(&serde_json::json!("live description")));
 
-        handler.handle_remove(MCP_TOOLKIT_TYPE_URL, "srv/cfg/support").await.unwrap();
-        assert!(toolkits.get(&tools, &http::Extensions::new(), "support").is_none());
-    }
-
-    #[cfg(feature = "codemode")]
-    #[tokio::test]
-    async fn normal_mode_ignores_toolkit_payloads_without_decoding_them() {
-        let handler = stub_handler();
-        let tools = empty_registry();
-        handler.register("srv/cfg".into(), &tools);
-
-        assert!(handler.handle_update(MCP_TOOLKIT_TYPE_URL, "srv/cfg/support", b"not protobuf").await.is_ok());
+        handler.handle_remove(MCP_SKILL_TYPE_URL, "srv/cfg/support").await.unwrap();
+        assert!(skills.mcp_get(&http::Extensions::new(), "skill://support/SKILL.md").is_none());
     }
 
     async fn drain_subscribes(rx: &mut mpsc::Receiver<SubscriptionEvent>) -> Vec<String> {

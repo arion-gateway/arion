@@ -9,4 +9,4 @@ wasi-sdk=25.0
 wizer=11.0.3
 wasm-tools=1.243.0
 wasi-adapter=wasmtime-40.0.4
-rustc=rustc 1.92.0 (ded5c06cf 2025-12-08)
+rustc=rustc 1.100.0 (0ef1bc386 2026-11-09)

@@ -32,8 +32,10 @@ mod search;
 mod tests;
 
 pub use dynamic::DynamicMcpServerEntry;
-pub(crate) use entry::catalog_page;
-pub use entry::{CatalogPage, CompactToolDefinition, NamespaceSummary, ToolDefinition, ToolEntry, ToolSource};
+pub use entry::{
+    CatalogPage, CompactToolDefinition, NamespaceSummary, ToolDefinition, ToolEntry, ToolSource, UpstreamCodeToolRef,
+};
+pub(crate) use entry::{catalog_page, convert_config_rbac_to_runtime};
 pub use errors::{CallToolError, ToolBuilderError};
 #[cfg(test)]
 pub(crate) use invoke::TestCallContext;
@@ -66,6 +68,7 @@ use crate::listeners::http_connection_manager::{RequestCtx, mcp_gateway::embeddi
 
 const MAX_MCP_TOOL_NAME_BYTES: usize = 128;
 pub const TOOL_SEARCH_TOOL_NAME: &str = "tool_search";
+pub const ARION_CODEMODE_META_KEY: &str = "arion/codeMode";
 #[cfg(any(test, feature = "codemode"))]
 pub const CODEMODE_EXECUTE_TOOL_NAME: &str = "execute";
 
@@ -313,22 +316,10 @@ impl ToolsRegistry {
         pinned.iter().filter(|(_, entry)| entry.is_permitted(req_ext)).map(|(_, entry)| StdArc::clone(entry)).collect()
     }
 
-    /// Returns `None` when any requested entry is absent or unauthorized.
-    pub fn permitted_entries_by_id(
-        &self,
-        req_ext: &http::Extensions,
-        ids: &[ToolId],
-    ) -> Option<Vec<StdArc<ToolEntry>>> {
+    /// Returns `false` when any requested entry is absent or unauthorized.
+    pub fn are_tools_permitted(&self, req_ext: &http::Extensions, ids: &[ToolId]) -> bool {
         let pinned = self.tools.pin();
-        let mut entries = Vec::with_capacity(ids.len());
-        for id in ids {
-            let entry = pinned.get(id)?;
-            if !entry.is_permitted(req_ext) {
-                return None;
-            }
-            entries.push(StdArc::clone(entry));
-        }
-        Some(entries)
+        ids.iter().all(|id| pinned.get(id).is_some_and(|entry| entry.is_permitted(req_ext)))
     }
 
     pub fn catalog_namespaces(
@@ -337,12 +328,27 @@ impl ToolsRegistry {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<CatalogPage<NamespaceSummary>, CallToolError> {
-        let mut counts = BTreeMap::<SmolStr, usize>::new();
+        let mut by_ns = BTreeMap::<SmolStr, (usize, Vec<UpstreamCodeToolRef>)>::new();
         for entry in self.permitted_snapshot(req_ext) {
-            *counts.entry(entry.id.namespace.clone()).or_default() += 1;
+            let (count, code_tools) = by_ns.entry(entry.id.namespace.clone()).or_default();
+            *count += 1;
+            if let Some(uc) = &entry.upstream_code {
+                code_tools.push(UpstreamCodeToolRef { name: entry.id.name.clone(), language: uc.language });
+            }
         }
-        let items =
-            counts.into_iter().map(|(namespace, tool_count)| NamespaceSummary { namespace, tool_count }).collect();
+        let dynamic_servers = self.dynamic_mcp_servers.pin();
+        let items = by_ns
+            .into_iter()
+            .map(|(namespace, (tool_count, mut upstream_code_tools))| {
+                upstream_code_tools.sort_by(|left, right| left.name.cmp(&right.name));
+                let description = dynamic_servers
+                    .get(namespace.as_str())
+                    .map(|server| &server.conf.description)
+                    .filter(|desc| !desc.is_empty())
+                    .cloned();
+                NamespaceSummary { namespace, tool_count, description, upstream_code_tools }
+            })
+            .collect();
         catalog_page(items, limit, offset)
     }
 
@@ -385,5 +391,10 @@ impl ToolsRegistry {
 
     pub fn has_progressive_tools(&self, req_ext: &http::Extensions) -> bool {
         self.permitted_snapshot(req_ext).iter().any(|entry| entry.disclosure_mode == DisclosureMode::Progressive)
+    }
+
+    #[cfg(feature = "codemode")]
+    pub fn has_mcp_tools(&self, req_ext: &http::Extensions) -> bool {
+        self.permitted_snapshot(req_ext).iter().any(|entry| entry.is_mcp_server())
     }
 }

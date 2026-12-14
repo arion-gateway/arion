@@ -35,7 +35,9 @@ use uuid::Uuid;
 
 use rmcp::model::{
     self, CallToolRequestMethod, ConstString, Implementation, InitializeRequestParams, InitializeResult,
-    InitializeResultMethod, InitializedNotificationMethod, ListToolsRequestMethod, NumberOrString, PingRequestMethod,
+    InitializeResultMethod, InitializedNotificationMethod, ListResourceTemplatesRequestMethod,
+    ListResourceTemplatesResult, ListResourcesRequestMethod, ListResourcesResult, ListToolsRequestMethod,
+    NumberOrString, PingRequestMethod, ReadResourceRequestMethod, ReadResourceResult, ResourceContents,
     ServerCapabilities, Tool,
 };
 
@@ -47,6 +49,7 @@ use crate::{
             RequestCtx,
             mcp_gateway::{
                 embeddings,
+                skills::{SKILLS_EXTENSION_ID, SkillRegistry},
                 tools::{
                     CallToolError, TOOL_SEARCH_TOOL_NAME, ToolBuilderError, ToolCallContext, ToolId, ToolSearchRequest,
                     ToolSearchScope, ToolsRegistry, serialize_json_rpc_response,
@@ -67,6 +70,9 @@ const MCP_MESSAGE_ENDPOINT: &str = "/mcp";
 const MCP_SEARCH_ENDPOINT: &str = "/mcp/search";
 const SESSION_IDLE_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(300);
 const TOOL_SEARCH_DESCRIPTION_NAME_LIMIT: usize = 256;
+const SKILLS_LIST_METHOD: &str = "skills/list";
+const SKILLS_GET_METHOD: &str = "skills/get";
+const RESOURCES_DIRECTORY_READ_METHOD: &str = "resources/directory/read";
 const CONNECTION_KEEP_ALIVE: HeaderValue = HeaderValue::from_static("keep-alive");
 const CONTENT_TYPE_JSON: HeaderValue = HeaderValue::from_static(MIME_APPLICATION_JSON);
 
@@ -314,13 +320,16 @@ impl Default for McpGatewayListenerContext {
 #[derive(Debug)]
 pub struct McpGatewayInner {
     tools: StdArc<ToolsRegistry>,
+    skills: StdArc<SkillRegistry>,
     mode: GatewayMode,
     tds_registration: Option<TdsRegistration>,
     initialize_result: InitializeResult,
 }
 
 #[derive(Debug)]
-struct ToolsMode;
+struct ToolsMode {
+    tools: StdArc<ToolsRegistry>,
+}
 
 #[derive(Debug)]
 enum GatewayMode {
@@ -336,28 +345,26 @@ impl GatewayMode {
 
     async fn list_tools(
         &self,
-        tools: &StdArc<ToolsRegistry>,
         req_ext: &http::Extensions,
         req_ctx: &RequestCtx,
     ) -> Result<model::ListToolsResult, CallToolError> {
         match self {
-            Self::Tools(mode) => mode.list_tools(tools, req_ext, req_ctx).await,
+            Self::Tools(mode) => mode.list_tools(req_ext, req_ctx).await,
             #[cfg(feature = "codemode")]
-            Self::Code(mode) => mode.list_tools(tools, req_ext, req_ctx).await,
+            Self::Code(mode) => mode.list_tools(req_ext, req_ctx).await,
         }
     }
 
     async fn call_tool(
         &self,
-        tools: &StdArc<ToolsRegistry>,
         cx: ToolCallContext<'_>,
         name: &str,
         arguments: Value,
     ) -> Result<model::CallToolResult, CallToolError> {
         let result = match self {
-            Self::Tools(mode) => mode.call_tool(tools, cx, name, arguments).await,
+            Self::Tools(mode) => mode.call_tool(cx, name, arguments).await,
             #[cfg(feature = "codemode")]
-            Self::Code(mode) => mode.call_tool(tools, cx, name, arguments).await,
+            Self::Code(mode) => mode.call_tool(cx, name, arguments).await,
         };
         result.or_else(CallToolError::into_tool_execution_error)
     }
@@ -366,12 +373,11 @@ impl GatewayMode {
 impl ToolsMode {
     async fn list_tools(
         &self,
-        registry: &ToolsRegistry,
         req_ext: &http::Extensions,
         req_ctx: &RequestCtx,
     ) -> Result<model::ListToolsResult, CallToolError> {
-        registry.ensure_tools_current(req_ctx).await?;
-        let (mut tools, progressive_names) = registry.list_disclosed_tools(req_ext);
+        self.tools.ensure_tools_current(req_ctx).await?;
+        let (mut tools, progressive_names) = self.tools.list_disclosed_tools(req_ext);
         if !progressive_names.is_empty() {
             let Value::Object(input_schema) = &*TOOL_SEARCH_INPUT_SCHEMA else { unreachable!() };
             tools.push(Tool::new(
@@ -410,26 +416,26 @@ impl ToolsMode {
 
     async fn call_tool(
         &self,
-        registry: &ToolsRegistry,
         cx: ToolCallContext<'_>,
         name: &str,
         arguments: Value,
     ) -> Result<model::CallToolResult, CallToolError> {
         if name == TOOL_SEARCH_TOOL_NAME {
-            registry.ensure_tools_current(cx.request).await?;
-            if !registry.has_progressive_tools(cx.extensions) {
+            self.tools.ensure_tools_current(cx.request).await?;
+            if !self.tools.has_progressive_tools(cx.extensions) {
                 return Err(CallToolError::ToolNotFound(TOOL_SEARCH_TOOL_NAME.to_owned()));
             }
             let request: ToolSearchRequest = serde_json::from_value(arguments)
                 .map_err(|error| CallToolError::ValidationError(format!("invalid tool_search arguments: {error}")))?;
-            let tools = registry.search_tools(cx.extensions, cx.request, request, ToolSearchScope::Progressive).await?;
+            let tools =
+                self.tools.search_tools(cx.extensions, cx.request, request, ToolSearchScope::Progressive).await?;
             let text = serde_json::to_string_pretty(&tools).unwrap_or_else(|_| "[]".to_owned());
             let content = model::ContentBlock::text(text);
             return Ok(model::CallToolResult::success(vec![content]));
         }
 
         let id = ToolId::parse_qualified(name).ok_or_else(|| CallToolError::ToolNotFound(name.to_owned()))?;
-        registry.invoke_tool(cx, &id, arguments).await
+        self.tools.invoke_tool(cx, &id, arguments).await
     }
 }
 
@@ -482,20 +488,6 @@ impl TryFrom<McpGatewayConfig> for McpGateway {
             return Err(ToolBuilderError::CodeModeFeatureDisabled);
         }
 
-        let mode = match &config.mode {
-            ConfigGatewayMode::Tools(_) => GatewayMode::Tools(ToolsMode),
-            ConfigGatewayMode::Code(code_mode) => {
-                #[cfg(feature = "codemode")]
-                {
-                    GatewayMode::Code(CodeMode::try_new(code_mode)?)
-                }
-                #[cfg(not(feature = "codemode"))]
-                {
-                    let _ = code_mode;
-                    unreachable!("codemode configuration was rejected above")
-                }
-            },
-        };
         let embeddings_client = match config.search.embeddings.clone() {
             Some(cfg) => {
                 let cfg = cfg.normalized().map_err(ToolBuilderError::InvalidEmbeddingsConfig)?;
@@ -514,29 +506,46 @@ impl TryFrom<McpGatewayConfig> for McpGateway {
         .with_open_api_sources(config.open_api_tool_sources.clone())?;
         let tools = StdArc::new(tools);
 
+        let skills = StdArc::new(SkillRegistry::with_config(StdArc::clone(&tools), config.skills.clone())?);
+
+        let mode = match &config.mode {
+            ConfigGatewayMode::Tools(_) => GatewayMode::Tools(ToolsMode { tools: StdArc::clone(&tools) }),
+            ConfigGatewayMode::Code(code_mode) => {
+                #[cfg(feature = "codemode")]
+                {
+                    GatewayMode::Code(CodeMode::try_new(code_mode, StdArc::clone(&tools), StdArc::clone(&skills))?)
+                }
+                #[cfg(not(feature = "codemode"))]
+                {
+                    let _ = code_mode;
+                    unreachable!("codemode configuration was rejected above")
+                }
+            },
+        };
+
         let tds_registration = if let Some(tds) = &config.tds {
             let runtime_id = crate::runtime_context::get_runtime_id();
             let server_name = config.server_info.name;
             super::uniqueness::claim(runtime_id, server_name)
                 .map_err(|name| ToolBuilderError::DuplicateServerName(name.as_str().into()))?;
             let scope = format_smolstr!("{server_name}/{config_name}", config_name = tds.config_name);
-            #[cfg(feature = "codemode")]
-            let toolkits = match &mode {
-                GatewayMode::Code(mode) => Some(mode.toolkits()),
-                GatewayMode::Tools(_) => None,
-            };
-            super::xds_handler::subscribe_for_updates(
-                scope.clone(),
-                &tools,
-                #[cfg(feature = "codemode")]
-                toolkits,
-            );
+            super::xds_handler::subscribe_for_updates(scope.clone(), &tools, &skills);
             Some(TdsRegistration { runtime_id, server_name, scope })
         } else {
             None
         };
 
-        let capabilities = ServerCapabilities::builder().enable_tools().enable_tool_list_changed().build();
+        let mut extensions = model::ExtensionCapabilities::new();
+        extensions.insert(
+            SKILLS_EXTENSION_ID.to_owned(),
+            serde_json::Map::from_iter([("directoryRead".to_owned(), Value::Bool(true))]),
+        );
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_tool_list_changed()
+            .enable_resources()
+            .enable_extensions_with(extensions)
+            .build();
         let server_info =
             Implementation::new(config.server_info.name.to_string(), config.server_info.version.to_string());
         let initialize_result = InitializeResult::new(capabilities).with_server_info(server_info);
@@ -546,7 +555,7 @@ impl TryFrom<McpGatewayConfig> for McpGateway {
             GatewayMode::Code(_) => initialize_result.with_instructions(CodeMode::instructions()),
         };
 
-        Ok(Self::with_inner(StdArc::new(McpGatewayInner { tools, mode, tds_registration, initialize_result })))
+        Ok(Self::with_inner(StdArc::new(McpGatewayInner { tools, skills, mode, tds_registration, initialize_result })))
     }
 }
 
@@ -915,7 +924,7 @@ impl McpGateway {
             },
             ListToolsRequestMethod::VALUE => {
                 debug!(target: "mcp_gateway", "handle_rpc_json_request: 'tools/list'");
-                let tools = match self.inner.mode.list_tools(&self.inner.tools, req_ext, req_ctx).await {
+                let tools = match self.inner.mode.list_tools(req_ext, req_ctx).await {
                     Ok(tools) => tools,
                     Err(err) => {
                         debug!(target: "mcp_gateway", "handle_rpc_json_request: 'tools/list' failed: {err:#}");
@@ -939,7 +948,7 @@ impl McpGateway {
                 let arguments = take_tool_call_arguments(&mut params);
 
                 let cx = ToolCallContext { extensions: req_ext, headers: req_headers, request: req_ctx, session };
-                let result = self.inner.mode.call_tool(&self.inner.tools, cx, &name, arguments).await;
+                let result = self.inner.mode.call_tool(cx, &name, arguments).await;
 
                 match result.and_then(|result| {
                     serialize_json_rpc_response(&self.request_id, &result).map_err(CallToolError::from)
@@ -951,13 +960,81 @@ impl McpGateway {
                     },
                 }
             },
+            method => match self.handle_skills_or_resources(req_ext, req_ctx, method, &rpc.request.params).await {
+                Ok(bytes) => Ok(MessageResult::JsonRpcResponse(bytes)),
+                Err(err) => Ok(MessageResult::JsonRpcError(self.build_json_rpc_error(err))),
+            },
+        }
+    }
+
+    fn json_rpc_ok<T: serde::Serialize>(&self, result: &T) -> Bytes {
+        serialize_json_rpc_response(&self.request_id, result).unwrap_or_default()
+    }
+
+    async fn ensure_tools_current(&self, req_ctx: &RequestCtx) -> Result<(), model::ErrorData> {
+        self.inner
+            .tools
+            .ensure_tools_current(req_ctx)
+            .await
+            .map_err(|err| model::ErrorData::internal_error(err.to_string(), None))
+    }
+
+    async fn handle_skills_or_resources(
+        &self,
+        req_ext: &http::Extensions,
+        req_ctx: &RequestCtx,
+        method: &str,
+        params: &model::JsonObject,
+    ) -> Result<Bytes, model::ErrorData> {
+        let require_uri = || {
+            params
+                .get("uri")
+                .and_then(Value::as_str)
+                .ok_or_else(|| model::ErrorData::invalid_params("'uri' parameter is required", None))
+        };
+        match method {
+            SKILLS_LIST_METHOD => {
+                self.ensure_tools_current(req_ctx).await?;
+                Ok(self.json_rpc_ok(&self.inner.skills.mcp_list(req_ext)))
+            },
+            SKILLS_GET_METHOD => {
+                let uri = require_uri()?;
+                self.ensure_tools_current(req_ctx).await?;
+                let res = self
+                    .inner
+                    .skills
+                    .mcp_get(req_ext, uri)
+                    .ok_or_else(|| model::ErrorData::invalid_params(format!("Skill not found: {uri}"), None))?;
+                Ok(self.json_rpc_ok(&res))
+            },
+            ListResourcesRequestMethod::VALUE => {
+                Ok(self.json_rpc_ok(&ListResourcesResult { result_type: None, ..Default::default() }))
+            },
+            ListResourceTemplatesRequestMethod::VALUE => {
+                Ok(self.json_rpc_ok(&ListResourceTemplatesResult { result_type: None, ..Default::default() }))
+            },
+            ReadResourceRequestMethod::VALUE => {
+                let uri = require_uri()?;
+                self.ensure_tools_current(req_ctx).await?;
+                let file = self.inner.skills.mcp_read_resource(req_ext, uri).ok_or_else(|| {
+                    model::ErrorData::resource_not_found("Resource not found", Some(json!({ "uri": uri })))
+                })?;
+                let contents = vec![ResourceContents::text(file.content, file.uri).with_mime_type(file.mime_type)];
+                let mut res = ReadResourceResult::new(contents);
+                res.result_type = None;
+                Ok(self.json_rpc_ok(&res))
+            },
+            RESOURCES_DIRECTORY_READ_METHOD => {
+                let uri = require_uri()?;
+                self.ensure_tools_current(req_ctx).await?;
+                let res = self.inner.skills.mcp_read_directory(req_ext, uri).ok_or_else(|| {
+                    model::ErrorData::invalid_params(format!("Skill directory not found: {uri}"), None)
+                })?;
+                Ok(self.json_rpc_ok(&res))
+            },
             _ => {
-                info!(target: "mcp_gateway", "handle_rpc_json_request: '{}' method unsupported.", rpc.request.method);
-                Ok(MessageResult::JsonRpcError(self.build_json_rpc_error(model::ErrorData::new(
-                    model::ErrorCode::METHOD_NOT_FOUND,
-                    "Method not found",
-                    None,
-                ))))
+                info!(target: "mcp_gateway", "handle_rpc_json_request: '{method}' method unsupported.");
+                Err(model::ErrorData::new(model::ErrorCode::METHOD_NOT_FOUND, "Method not found", None))
             },
         }
     }
@@ -1024,8 +1101,8 @@ mod tests {
     use super::super::tools::{CODEMODE_EXECUTE_TOOL_NAME, TestCallContext};
     use super::*;
     use arion_configuration::config::network_filters::http_connection_manager::http_filters::mcp_gateway::{
-        DisclosureMode, EmbeddingVector, HttpUpstreamPolicy, McpCodeMode, McpGatewayMode, McpServerInfo, McpTool,
-        McpToolSearch, McpToolsMode, UpstreamBackend, UpstreamLimits,
+        DisclosureMode, EmbeddingVector, HttpUpstreamPolicy, McpCodeMode, McpGatewayMode, McpServerInfo, McpSkill,
+        McpSkillToolRef, McpTool, McpToolSearch, McpToolsMode, UpstreamBackend, UpstreamLimits,
     };
 
     #[test]
@@ -1106,6 +1183,7 @@ mod tests {
             server_info: McpServerInfo { name: "test".into(), version: "1".into() },
             tools: Vec::new(),
             open_api_tool_sources: Vec::new(),
+            skills: Vec::new(),
             dynamic_mcp_servers: Vec::new(),
             tds: None,
             search: McpToolSearch::default(),
@@ -1121,12 +1199,7 @@ mod tests {
         let GatewayMode::Code(mode) = &gateway.inner.mode else { panic!("codemode") };
         let cx = TestCallContext::default();
         let result = mode
-            .call_tool(
-                &gateway.inner.tools,
-                cx.context(),
-                CODEMODE_EXECUTE_TOOL_NAME,
-                json!({ "code": "return { answer: 42 as number }" }),
-            )
+            .call_tool(cx.context(), CODEMODE_EXECUTE_TOOL_NAME, json!({ "code": "return { answer: 42 as number }" }))
             .await
             .expect("execute result");
 
@@ -1148,6 +1221,7 @@ mod tests {
             server_info: McpServerInfo { name: "test".into(), version: "1".into() },
             tools: Vec::new(),
             open_api_tool_sources: Vec::new(),
+            skills: Vec::new(),
             dynamic_mcp_servers: Vec::new(),
             tds: None,
             search: McpToolSearch::default(),
@@ -1175,6 +1249,7 @@ mod tests {
             rbac: None,
             embedding: EmbeddingVector::default(),
             disclosure_mode,
+            upstream_code: None,
         }
     }
 
@@ -1183,12 +1258,8 @@ mod tests {
         let mut config = config_with_tools_mode();
         config.tools = vec![actual_tool("eager_only", DisclosureMode::Eager)];
         let gateway = McpGateway::try_from(config).expect("tools gateway");
-        let listed = gateway
-            .inner
-            .mode
-            .list_tools(&gateway.inner.tools, &http::Extensions::new(), &RequestCtx::default())
-            .await
-            .expect("tools/list");
+        let listed =
+            gateway.inner.mode.list_tools(&http::Extensions::new(), &RequestCtx::default()).await.expect("tools/list");
         assert_eq!(listed.tools.iter().map(|tool| tool.name.as_ref()).collect::<Vec<_>>(), ["crm.eager_only"]);
 
         let mut config = config_with_tools_mode();
@@ -1197,12 +1268,8 @@ mod tests {
             actual_tool("hidden_one", DisclosureMode::Progressive),
         ];
         let gateway = McpGateway::try_from(config).expect("tools gateway");
-        let listed = gateway
-            .inner
-            .mode
-            .list_tools(&gateway.inner.tools, &http::Extensions::new(), &RequestCtx::default())
-            .await
-            .expect("tools/list");
+        let listed =
+            gateway.inner.mode.list_tools(&http::Extensions::new(), &RequestCtx::default()).await.expect("tools/list");
         assert_eq!(
             listed.tools.iter().map(|tool| tool.name.as_ref()).collect::<Vec<_>>(),
             ["crm.eager_one", TOOL_SEARCH_TOOL_NAME]
@@ -1211,6 +1278,40 @@ mod tests {
         let description = search_tool.description.as_deref().unwrap();
         assert!(description.contains("crm.hidden_one"));
         assert!(!description.contains("crm.eager_one"));
+    }
+
+    #[tokio::test]
+    async fn gateway_advertises_skills_extension_and_serves_verbatim_skill() {
+        const SKILL_MD: &str =
+            "---\nname: customer-intake\ndescription: Intake a customer request\n---\nLook up the customer first.";
+        let mut config = config_with_tools_mode();
+        config.tools = vec![actual_tool("find_customer", DisclosureMode::Eager)];
+        config.skills = vec![McpSkill {
+            name: Some("customer-intake".into()),
+            skill_md: SKILL_MD.into(),
+            tools: vec![McpSkillToolRef { namespace: "crm".into(), name: "find_customer".into() }],
+            files: Vec::new(),
+            rbac: None,
+        }];
+        let gateway = McpGateway::try_from(config).expect("tools gateway");
+        assert!(
+            gateway
+                .inner
+                .initialize_result
+                .capabilities
+                .extensions
+                .as_ref()
+                .is_some_and(|ext| ext.contains_key(SKILLS_EXTENSION_ID))
+        );
+        let resources = gateway.inner.initialize_result.capabilities.resources.as_ref().expect("resources capability");
+        assert_eq!(resources.list_changed, None);
+
+        let listed_tools =
+            gateway.inner.mode.list_tools(&http::Extensions::new(), &RequestCtx::default()).await.expect("tools/list");
+        assert_eq!(listed_tools.tools.iter().map(|tool| tool.name.as_ref()).collect::<Vec<_>>(), ["crm.find_customer"]);
+
+        let read = gateway.inner.skills.mcp_read_resource(&http::Extensions::new(), "skill://customer-intake/SKILL.md");
+        assert_eq!(read.expect("SKILL.md").content, SKILL_MD);
     }
 
     #[tokio::test]
@@ -1225,7 +1326,7 @@ mod tests {
         let result = gateway
             .inner
             .mode
-            .call_tool(&gateway.inner.tools, cx.context(), TOOL_SEARCH_TOOL_NAME, json!({ "query": "find customer" }))
+            .call_tool(cx.context(), TOOL_SEARCH_TOOL_NAME, json!({ "query": "find customer" }))
             .await
             .expect("tool_search call");
         let text = result.content.first().and_then(|block| block.as_text()).expect("text block");
@@ -1251,7 +1352,7 @@ mod tests {
         let result = gateway
             .inner
             .mode
-            .call_tool(&gateway.inner.tools, cx.context(), "crm.find_customer", json!({}))
+            .call_tool(cx.context(), "crm.find_customer", json!({}))
             .await
             .expect("validation failures are tool results, not JSON-RPC errors");
 
