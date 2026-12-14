@@ -42,6 +42,7 @@ pub async fn help_handler(State(mut _admin_state): State<AdminState>) -> String 
         "  /certs: print certs on machine\n",
         "  /clusters: upstream cluster status\n",
         CONFIG_DUMP_HELP,
+        "  /drain_listeners (POST): drain listeners (?graceful to drain over --drain-time-s)\n",
         "  /help: print out list of admin commands\n",
         "  /listeners: print listener info\n",
         "  /memory: print current allocation/heap usage\n",

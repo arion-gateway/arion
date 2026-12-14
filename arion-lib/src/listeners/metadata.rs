@@ -25,6 +25,7 @@ use triomphe::Arc;
 use arion_configuration::config::common::TlvType;
 use smol_str::SmolStr;
 
+use super::drain::DrainHandle;
 use crate::utils::StreamMetrics;
 
 #[derive(Debug, Clone)]
@@ -80,12 +81,17 @@ impl DownstreamMetadata {
 pub struct ConnMeta {
     pub downstream: Arc<DownstreamMetadata>,
     pub(crate) stream_metrics: Arc<StreamMetrics>,
+    pub(crate) drain: DrainHandle,
 }
 
 impl ConnMeta {
     #[inline]
-    pub(crate) fn new(downstream: Arc<DownstreamMetadata>, stream_metrics: Arc<StreamMetrics>) -> Self {
-        Self { downstream, stream_metrics }
+    pub(crate) fn new(
+        downstream: Arc<DownstreamMetadata>,
+        stream_metrics: Arc<StreamMetrics>,
+        drain: DrainHandle,
+    ) -> Self {
+        Self { downstream, stream_metrics, drain }
     }
 
     #[inline]
@@ -123,6 +129,6 @@ impl Default for ConnMeta {
             None::<&str>,
             "synthetic".into(),
         ));
-        Self::new(downstream, Arc::new(StreamMetrics::default()))
+        Self::new(downstream, Arc::new(StreamMetrics::default()), DrainHandle::default())
     }
 }

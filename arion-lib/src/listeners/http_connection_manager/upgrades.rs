@@ -116,7 +116,7 @@ pub async fn handle_websocket_upgrade(
                     let response_upgrade = hyper::upgrade::on(&mut upstream_response);
                     #[cfg(feature = "metrics")]
                     let cluster_name = svc_channel.cluster_name();
-                    tokio::spawn(async move {
+                    req_ctx.conn.drain.spawn_connection(async move {
                         #[cfg(feature = "metrics")]
                         let shard_id = get_shard_id!();
 

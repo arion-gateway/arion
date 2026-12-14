@@ -63,6 +63,8 @@ pub struct Options {
         value_delimiter = ',',
     )]
     pub core_ids: Option<Vec<usize>>,
+    #[arg(help = "Time in seconds to drain connections before force-closing", long = "drain-time-s")]
+    pub drain_time_s: Option<u64>,
 }
 
 impl Options {
@@ -81,6 +83,7 @@ impl Options {
             max_io_events_per_tick: None,
             clusters_manager_queue_length: None,
             core_ids: None,
+            drain_time_s: None,
         }
     }
     pub fn from_path_to_envoy(path: impl Into<PathBuf>) -> Self {
@@ -94,6 +97,7 @@ impl Options {
             max_io_events_per_tick: None,
             clusters_manager_queue_length: None,
             core_ids: None,
+            drain_time_s: None,
         }
     }
 }

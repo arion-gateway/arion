@@ -33,6 +33,7 @@ struct ServerInfoResponse {
 #[derive(Serialize)]
 struct CommandLineOptions {
     concurrency: usize,
+    drain_time: String,
 }
 
 #[derive(Serialize)]
@@ -49,6 +50,9 @@ pub async fn server_info_handler(State(admin_state): State<AdminState>) -> impl 
         .unwrap_or_else(|| "INITIALIZING".to_owned());
 
     let concurrency = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let drain_time_s = arion_lib::RUNTIME_CONFIG
+        .get()
+        .map_or(arion_configuration::config::runtime::DEFAULT_DRAIN_TIME_S, |rt| rt.drain_time_s);
 
     let node = admin_state.bootstrap.node.as_ref().map_or_else(
         || NodeInfo { id: String::new(), cluster: String::new() },
@@ -60,7 +64,7 @@ pub async fn server_info_handler(State(admin_state): State<AdminState>) -> impl 
         state,
         uptime_current_epoch: uptime_str.clone(),
         uptime_all_epochs: uptime_str,
-        command_line_options: CommandLineOptions { concurrency },
+        command_line_options: CommandLineOptions { concurrency, drain_time: format!("{drain_time_s}s") },
         node,
     })
 }

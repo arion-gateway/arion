@@ -73,6 +73,7 @@ pub use listeners::http_connection_manager::mcp_gateway::xds_handler as mcp_xds_
 pub use listeners::listener::ListenerFactory;
 pub use listeners_manager::{ListenerConfigurationChange, ListenersManager, RouteConfigurationChange};
 pub use secrets::{CertInfo, SecretManager};
+pub use tokio_util::sync::CancellationToken;
 pub(crate) use transport::AsyncInstrumentedStream;
 
 use std::error::Error as StdError;
@@ -532,12 +533,18 @@ pub fn new_configuration_channel(capacity: usize) -> (ConfigurationSenders, Conf
 
 /// Start the listeners manager directly without spawning a background task.
 /// Caller must be inside a Tokio runtime and await this async function.
-pub async fn start_listener_manager(configuration_receivers: ConfigurationReceivers) -> Result<()> {
+pub async fn start_listener_manager(
+    configuration_receivers: ConfigurationReceivers,
+    drain_time: Duration,
+    shutdown: CancellationToken,
+) -> Result<()> {
     let ConfigurationReceivers { listener_configuration_receiver, route_configuration_receiver } =
         configuration_receivers;
 
     tracing::debug!("listeners manager starting");
-    let mgr = ListenersManager::new(listener_configuration_receiver, route_configuration_receiver);
+    let mgr = ListenersManager::new(listener_configuration_receiver, route_configuration_receiver)
+        .with_drain_time(drain_time)
+        .with_shutdown(shutdown);
     mgr.start().await.map_err(|err| {
         tracing::warn!(error = %err, "listeners manager exited with error");
         err
