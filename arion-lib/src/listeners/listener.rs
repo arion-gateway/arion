@@ -19,6 +19,7 @@
 //
 
 use super::{
+    drain::DrainHandle,
     filterchain::{ConnectionHandler, FilterchainBuilder, FilterchainType},
     filterchain_matcher::FilterChains,
     internal_registry::{self, InternalConnection},
@@ -290,7 +291,7 @@ impl Listener {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub async fn start(self) -> Error {
+    pub async fn start(self, drain: DrainHandle) -> Result<()> {
         let Self {
             name,
             binding,
@@ -311,10 +312,7 @@ impl Listener {
 
         match binding {
             ListenerBinding::Socket { address, bind_device, tcp_backlog_size } => {
-                let listener = match configure_and_start_tcp_listener(address, bind_device.as_ref(), tcp_backlog_size) {
-                    Ok(x) => x,
-                    Err(e) => return e,
-                };
+                let listener = configure_and_start_tcp_listener(address, bind_device.as_ref(), tcp_backlog_size)?;
 
                 let actual_address = listener.local_addr().unwrap_or(address);
                 info!("listener '{name}' started: {actual_address}");
@@ -325,6 +323,10 @@ impl Listener {
                 loop {
                     tokio::select! {
                         biased;
+                        () = drain.draining() => {
+                            debug!("listener '{name}' stopping accept loop (draining)");
+                            return Ok(());
+                        },
                         maybe_stream = listener.accept() => {
                             match maybe_stream {
                                 Ok((stream, peer_addr)) => {
@@ -373,7 +375,8 @@ impl Listener {
                                     #[cfg(feature = "access-log")]
                                     let mut conn_formatters : Vec<_> = access_log.iter().map(AccessLog::get_logger).cloned().collect();
 
-                                    tokio::spawn(async move {
+                                    let conn_drain = drain.clone();
+                                    drain.spawn_connection(async move {
                                         let start = Instant::now();
 
                                         #[cfg(feature = "access-log")]
@@ -458,6 +461,7 @@ impl Listener {
                                             ConnectionSource::Socket { local_address: local_address.unwrap_or(address), peer_addr, proxy_protocol_config },
                                             stream.into(),
                                             start,
+                                            conn_drain,
                                         ).await;
                                     });
 
@@ -476,7 +480,7 @@ impl Listener {
                         maybe_route_update = route_updates_receiver.recv() => {
                             match maybe_route_update {
                                 Ok(route_update) => {Self::process_route_update(name.as_str(), &filter_chains, route_update)},
-                                Err(e) => {return e.into();}
+                                Err(e) => {return Err(e.into());}
                             }
                         },
                         maybe_secret_update = secret_updates_receiver.recv() => {
@@ -486,7 +490,7 @@ impl Listener {
                                     Self::process_secret_update(name.as_str(), &mut filter_chains_clone, secret_update);
                                     filter_chains = Arc::new(filter_chains_clone);
                                 }
-                                Err(e) => {return e.into();}
+                                Err(e) => {return Err(e.into());}
                             }
                         }
                     }
@@ -494,16 +498,19 @@ impl Listener {
             },
             ListenerBinding::Internal => {
                 let (tx, mut rx) = mpsc::channel::<InternalConnection>(128);
-
-                internal_registry::register(name, tx);
+                let registration_id = internal_registry::register(name, tx);
                 scopeguard::defer! {
-                    internal_registry::unregister(name.as_str());
+                    internal_registry::unregister(name.as_str(), registration_id);
                 }
                 info!("internal listener '{name}' started");
 
                 loop {
                     tokio::select! {
                         biased;
+                        () = drain.draining() => {
+                            debug!("internal listener '{name}' stopping accept loop (draining)");
+                            return Ok(());
+                        },
                         maybe_connection = rx.recv() => {
                             match maybe_connection {
                                 Some(InternalConnection { stream, downstream_metadata, start_instant }) => {
@@ -513,24 +520,29 @@ impl Listener {
                                     with_metric!(listeners::DOWNSTREAM_CX_ACTIVE, add, 1, shard_id, &[KeyValue::new("listener", listener_name.as_str())]);
 
                                     let filter_chains = Arc::clone(&filter_chains);
-                                    tokio::spawn(Self::process_connection(
-                                        name,
-                                        filter_chains,
-                                        with_tls_inspector,
-                                        ConnectionSource::Internal { metadata: downstream_metadata },
-                                        stream,
-                                        start_instant,
-                                    ));
+                                    let conn_drain = drain.clone();
+                                    drain.spawn_connection(async move {
+                                        _ = Self::process_connection(
+                                            name,
+                                            filter_chains,
+                                            with_tls_inspector,
+                                            ConnectionSource::Internal { metadata: downstream_metadata },
+                                            stream,
+                                            start_instant,
+                                            conn_drain,
+                                        )
+                                        .await;
+                                    });
                                 },
                                 None => {
-                                    return "Internal listener channel closed".into();
+                                    return Err("Internal listener channel closed".into());
                                 }
                             }
                         },
                         maybe_route_update = route_updates_receiver.recv() => {
                             match maybe_route_update {
                                 Ok(route_update) => {Self::process_route_update(name.as_str(), &filter_chains, route_update)},
-                                Err(e) => {return e.into();}
+                                Err(e) => {return Err(e.into());}
                             }
                         },
                         maybe_secret_update = secret_updates_receiver.recv() => {
@@ -540,7 +552,7 @@ impl Listener {
                                     Self::process_secret_update(name.as_str(), &mut filter_chains_clone, secret_update);
                                     filter_chains = Arc::new(filter_chains_clone);
                                 }
-                                Err(e) => {return e.into();}
+                                Err(e) => {return Err(e.into());}
                             }
                         }
                     }
@@ -567,6 +579,7 @@ impl Listener {
         source: ConnectionSource,
         mut stream: AsyncInstrumentedStream,
         start_instant: std::time::Instant,
+        drain: DrainHandle,
     ) -> Result<()> {
         #[cfg(feature = "metrics")]
         let shard_id = get_shard_id!();
@@ -665,6 +678,7 @@ impl Listener {
                         stream,
                         Arc::new(DownstreamMetadata::new(connection_metadata, sni, listener_name)),
                         start_instant,
+                        drain,
                     )
                     .await;
             }

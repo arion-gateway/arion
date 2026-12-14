@@ -73,6 +73,15 @@ pub async fn home_handler(State(mut _admin_state): State<AdminState>) -> Html<St
                             tr { td class="command-cell" { a href="/config_dump" { "/config_dump" } } td class="desc-cell" { "dump current Arion configs" } }
                         }
 
+                        tr {
+                            td class="command-cell" {
+                                form action="/drain_listeners?graceful" method="post" {
+                                    button type="submit" { "/drain_listeners" }
+                                }
+                            }
+                            td class="desc-cell" { "drain listeners" }
+                        }
+
                         tr { td class="command-cell" { a href="/help" { "/help" } } td class="desc-cell" { "print out list of admin commands" } }
                         tr { td class="command-cell" { a href="/listeners" { "/listeners" } } td class="desc-cell" { "print listener info" } }
                         tr { td class="command-cell" { a href="/memory" { "/memory" } } td class="desc-cell" { "print current allocation/heap usage" } }

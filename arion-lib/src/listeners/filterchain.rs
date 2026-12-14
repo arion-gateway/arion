@@ -19,6 +19,7 @@
 //
 
 use super::{
+    drain::DrainHandle,
     http_connection_manager::{AlpnCodecs, HttpConnectionManager, HttpConnectionManagerBuilder},
     tcp_proxy::{TcpProxy, TcpProxyBuilder},
 };
@@ -259,6 +260,7 @@ impl FilterchainType {
         stream: AsyncInstrumentedStream,
         metadata: Arc<DownstreamMetadata>,
         #[allow(unused_variables)] start_instant: std::time::Instant,
+        drain: DrainHandle,
     ) -> Result<()> {
         #[cfg(feature = "metrics")]
         let shard_id = get_shard_id!();
@@ -336,7 +338,7 @@ impl FilterchainType {
                     CodecType::Http2 => hyper_server.http2_only(),
                     CodecType::Auto => hyper_server,
                 };
-                let conn = ConnMeta::new(metadata, stream_metrics);
+                let conn = ConnMeta::new(metadata, stream_metrics, drain.clone());
                 let trans_svc = HttpConnectionManager::transaction_context_svc(http_connection_manager, conn);
                 // `service_fn` keeps the per-request future monomorphized (stack-allocated,
                 // polled in place): no `Box::pin` allocation on the hot path.
@@ -349,10 +351,17 @@ impl FilterchainType {
                     let svc = StdArc::clone(&trans_svc);
                     svc.handle_request(req)
                 });
-                hyper_server
-                    .serve_connection_with_upgrades(stream, svc)
-                    .await
-                    .inspect_err(|err| debug!("{listener_name} : HTTP connection error: {err}"))
+                let conn = hyper_server.serve_connection_with_upgrades(stream, svc);
+                tokio::pin!(conn);
+                let res = tokio::select! {
+                    biased;
+                    () = drain.draining() => {
+                        conn.as_mut().graceful_shutdown();
+                        conn.as_mut().await
+                    }
+                    res = conn.as_mut() => res,
+                };
+                res.inspect_err(|err| debug!("{listener_name} : HTTP connection error: {err}"))
                     .map_err(|e| Error::from(DownstreamError::from(e)))
             },
             ConnectionHandler::Tcp(tcp_proxy) => {

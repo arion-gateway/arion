@@ -43,9 +43,9 @@ use arion_lib::access_log::{AccessLogHeaders, start_access_loggers, update_confi
 
 use anyhow::{Context, Result};
 use arion_lib::{
-    ConfigurationReceivers, ConfigurationSenders, ListenerConfigurationChange, PartialClusterType, SecretManager,
-    build_listener_factories, clusters::cluster::ClusterType, get_secrets_and_clusters, new_configuration_channel,
-    runtime_config,
+    CancellationToken, ConfigurationReceivers, ConfigurationSenders, ListenerConfigurationChange, PartialClusterType,
+    SecretManager, build_listener_factories, clusters::cluster::ClusterType, get_secrets_and_clusters,
+    new_configuration_channel, runtime_config,
 };
 #[cfg(feature = "metrics")]
 use arion_metrics::{OtelExporterConfig, metrics::init_global_metrics, wait_for_metrics_setup};
@@ -54,6 +54,7 @@ use parking_lot::RwLock;
 use std::{
     sync::Arc as StdArc,
     thread::{self, JoinHandle},
+    time::Duration,
 };
 use triomphe::Arc;
 
@@ -125,6 +126,9 @@ fn launch_runtimes(
     let rt_config = runtime_config();
     let num_runtimes = rt_config.num_runtimes();
     let num_cpus = rt_config.num_cpus();
+    let drain_time = rt_config.drain_time();
+    let proxy_shutdown = CancellationToken::new();
+    let services_shutdown = CancellationToken::new();
 
     // build the XDS configuration channels...
     //
@@ -199,6 +203,8 @@ fn launch_runtimes(
         rt_config.num_service_threads.get() as usize,
         None,
         service_info,
+        proxy_shutdown.clone(),
+        services_shutdown.clone(),
     )?;
 
     #[cfg(feature = "metrics")]
@@ -223,30 +229,36 @@ fn launch_runtimes(
 
     info!("Launching {num_runtimes} Proxy runtime(s) with {num_threads_per_runtime} thread(s) each");
 
-    let proxy_handles = {
-        (0..num_runtimes)
-            .zip(config_receivers)
-            .map(|(id, config_receivers)| {
-                spawn_proxy_runtime_from_thread(
-                    "proxy",
-                    num_threads_per_runtime,
-                    RuntimeId(id),
-                    rt_config.affinity_strategy.clone(),
-                    config_receivers,
-                    #[cfg(feature = "metrics")]
-                    otel_exporters.clone(),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
+    let proxy_handles = (0..num_runtimes)
+        .zip(config_receivers)
+        .map(|(id, config_receivers)| {
+            spawn_proxy_runtime_from_thread(
+                "proxy",
+                num_threads_per_runtime,
+                RuntimeId(id),
+                rt_config.affinity_strategy.clone(),
+                config_receivers,
+                drain_time,
+                proxy_shutdown.clone(),
+                #[cfg(feature = "metrics")]
+                otel_exporters.clone(),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
 
-    let handles = proxy_handles.into_iter().chain(std::iter::once(services_handle)).collect::<Vec<_>>();
     set_proxy_state(ProxyState::Live);
 
-    for h in handles {
+    // Wait for all proxy runtimes to finish draining before stopping the services runtime
+    // (keeps /ready returning 503 and access loggers / metrics active during drain).
+    for h in proxy_handles {
         if let Err(err) = h.join() {
-            warn!("Closing handler with error {err:?}");
+            warn!("Closing proxy handler with error {err:?}");
         }
+    }
+
+    services_shutdown.cancel();
+    if let Err(err) = services_handle.join() {
+        warn!("Closing services handler with error {err:?}");
     }
 
     #[cfg(feature = "instrumentation")]
@@ -267,6 +279,8 @@ fn spawn_proxy_runtime_from_thread(
     runtime_id: RuntimeId,
     affinity_info: Option<Affinity>,
     configuration_receivers: ConfigurationReceivers,
+    drain_time: Duration,
+    shutdown: CancellationToken,
     #[cfg(feature = "metrics")] otel_exporters: Vec<OtelExporterConfig>,
 ) -> Result<RuntimeHandle> {
     let thread_name = build_thread_name(thread_name, Some(runtime_id));
@@ -279,31 +293,30 @@ fn spawn_proxy_runtime_from_thread(
         let rt = runtime::build_tokio_runtime(&thread_name, num_threads, Some(runtime_id), affinity_info);
 
         rt.block_on(async {
-            tokio::select! {
-                result = start_proxy(configuration_receivers) => {
-                    if let Err(err) = result {
-                        tracing::error!("Proxy Runtime terminated with error: {err:?}");
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        std::process::exit(1);
-                    }
+            match start_proxy(configuration_receivers, drain_time, shutdown).await {
+                Ok(()) => {
                     info!("Proxy Runtime terminated!");
                     Ok(())
-                }
-                _ = tokio::signal::ctrl_c() => {
-                    info!("CTRL+C (Proxy runtime)!");
-                    Ok(())
-                }
+                },
+                Err(err) => {
+                    tracing::error!("Proxy Runtime terminated with error: {err:?}");
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    std::process::exit(1);
+                },
             }
         })
     })?;
     Ok(handle)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_services_runtime_from_thread(
     thread_name: &'static str,
     num_threads: usize,
     affinity_info: Option<Affinity>,
     service_info: ServiceInfo,
+    proxy_shutdown: CancellationToken,
+    services_shutdown: CancellationToken,
 ) -> Result<RuntimeHandle> {
     let thread_name = build_thread_name(thread_name, None);
 
@@ -314,6 +327,17 @@ fn spawn_services_runtime_from_thread(
         let rt = runtime::build_tokio_runtime(&thread_name, num_threads, None, affinity_info);
 
         rt.block_on(async {
+            tokio::spawn(async move {
+                wait_for_shutdown_signal().await;
+                info!("Shutdown signal received, draining listeners");
+                set_proxy_state(ProxyState::Draining);
+                proxy_shutdown.cancel();
+
+                wait_for_shutdown_signal().await;
+                warn!("Second shutdown signal received, exiting immediately");
+                std::process::exit(1);
+            });
+
             tokio::select! {
                 result = spawn_services(service_info) => {
                     if let Err(err) = result {
@@ -321,18 +345,40 @@ fn spawn_services_runtime_from_thread(
                         std::thread::sleep(std::time::Duration::from_millis(100));
                         std::process::exit(1);
                     }
-                    info!("Service Runtime terminated!");
-                    Ok(())
+                    // Keep the signal watcher alive until all proxy runtimes have exited.
+                    services_shutdown.cancelled().await;
                 }
-                _ = tokio::signal::ctrl_c() => {
-                    info!("CTRL+C (service runtime)!");
-                    Ok(())
-                }
+                () = services_shutdown.cancelled() => {}
             }
+            info!("Service Runtime terminated!");
+            Ok(())
         })
     })?;
 
     Ok(rt_handle)
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = sigterm.recv() => {},
+                }
+            },
+            Err(err) => {
+                warn!("Failed to install SIGTERM handler: {err}");
+                _ = tokio::signal::ctrl_c().await;
+            },
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[inline]
@@ -489,7 +535,11 @@ async fn push_initial_listeners(
     Ok(())
 }
 
-async fn start_proxy(configuration_receivers: ConfigurationReceivers) -> Result<()> {
-    arion_lib::start_listener_manager(configuration_receivers).await?;
+async fn start_proxy(
+    configuration_receivers: ConfigurationReceivers,
+    drain_time: Duration,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    arion_lib::start_listener_manager(configuration_receivers, drain_time, shutdown).await?;
     Ok(())
 }

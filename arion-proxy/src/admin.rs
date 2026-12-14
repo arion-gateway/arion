@@ -24,21 +24,26 @@ use triomphe::Arc;
 use anyhow::Result;
 use arion_configuration::config::Bootstrap;
 use arion_lib::{ConfigDump, ConfigurationSenders, ListenerConfigurationChange, SecretManager};
-use axum::{Router, routing::get};
+use axum::{
+    Router,
+    routing::{get, post},
+};
 use parking_lot::RwLock;
 use pingora_timeout::fast_timeout::fast_timeout;
 use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::admin::{
-    certs::certs_handler, clusters::clusters_handler, help::help_handler, home::home_handler,
-    listeners::listeners_handler, memory::memory_handler, ready::ready_handler, server_info::server_info_handler,
+    certs::certs_handler, clusters::clusters_handler, drain_listeners::drain_listeners_handler, help::help_handler,
+    home::home_handler, listeners::listeners_handler, memory::memory_handler, ready::ready_handler,
+    server_info::server_info_handler,
 };
 
 mod certs;
 mod clusters;
 #[cfg(feature = "config-dump")]
 mod config_dump;
+mod drain_listeners;
 mod help;
 mod home;
 mod listeners;
@@ -102,13 +107,13 @@ fn build_admin_router(admin_state: AdminState) -> Router {
         router = router.route("/config_dump", get(config_dump::config_dump_handler))
     }
 
+    router = router.route("/drain_listeners", post(drain_listeners_handler));
     router = router.route("/help", get(help_handler));
     router = router.route("/listeners", get(listeners_handler));
     router = router.route("/memory", get(memory_handler));
     #[cfg(feature = "metrics")]
     {
         use crate::admin::reset_counters::reset_counters_handler;
-        use axum::routing::post;
         router = router.route("/reset_counters", post(reset_counters_handler))
     };
 
@@ -160,8 +165,12 @@ mod tests {
     use axum_test::TestServer;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    static PROXY_STATE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn ready_endpoint_response() {
+        let _guard = PROXY_STATE_TEST_LOCK.lock().await;
+        set_proxy_state(ProxyState::Initializing);
         let admin_state = AdminState {
             bootstrap: Bootstrap::default(),
             configuration_senders: vec![],
@@ -315,5 +324,41 @@ mod tests {
         assert!(start.elapsed() < budget * 3, "gave up after {:?}, well past the budget", start.elapsed());
         task_a.abort();
         task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn drain_listeners_fans_out_and_marks_proxy_draining() {
+        let _guard = PROXY_STATE_TEST_LOCK.lock().await;
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        let (route_a, _route_rx_a) = mpsc::channel(4);
+        let (tx_b, mut rx_b) = mpsc::channel(4);
+        let (route_b, _route_rx_b) = mpsc::channel(4);
+
+        let admin_state = AdminState {
+            bootstrap: Bootstrap::default(),
+            configuration_senders: vec![
+                ConfigurationSenders::new(tx_a, route_a),
+                ConfigurationSenders::new(tx_b, route_b),
+            ],
+            secret_manager: Arc::new(RwLock::new(arion_lib::SecretManager::default())),
+            server_startup: Instant::now(),
+        };
+        let server = TestServer::new(build_admin_router(admin_state)).unwrap();
+
+        set_proxy_state(ProxyState::Live);
+        server.get("/ready").await.assert_status_ok();
+
+        let resp = server.post("/drain_listeners?graceful").await;
+        resp.assert_status_ok();
+        assert_eq!(resp.text(), "OK\n");
+        server.get("/ready").await.assert_status_service_unavailable();
+
+        assert!(matches!(rx_a.recv().await, Some(ListenerConfigurationChange::DrainListeners { graceful: true })));
+        assert!(matches!(rx_b.recv().await, Some(ListenerConfigurationChange::DrainListeners { graceful: true })));
+
+        let resp = server.post("/drain_listeners").await;
+        resp.assert_status_ok();
+        assert!(matches!(rx_a.recv().await, Some(ListenerConfigurationChange::DrainListeners { graceful: false })));
+        assert!(matches!(rx_b.recv().await, Some(ListenerConfigurationChange::DrainListeners { graceful: false })));
     }
 }

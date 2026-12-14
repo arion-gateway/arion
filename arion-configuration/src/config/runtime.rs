@@ -24,9 +24,16 @@ use std::{
     fmt::Display,
     num::{NonZeroU32, NonZeroUsize},
     ops::Deref,
+    time::Duration,
 };
 
 use crate::options::Options;
+
+pub const DEFAULT_DRAIN_TIME_S: u64 = 600;
+
+fn default_drain_time_s() -> u64 {
+    DEFAULT_DRAIN_TIME_S
+}
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone)]
 pub struct Runtime {
@@ -47,6 +54,8 @@ pub struct Runtime {
     pub max_io_events_per_tick: Option<NonZeroUsize>,
     #[serde(default, skip_serializing_if = "CodeModeRuntime::is_default")]
     pub codemode: CodeModeRuntime,
+    #[serde(default = "default_drain_time_s")]
+    pub drain_time_s: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone)]
@@ -138,6 +147,11 @@ impl Runtime {
 
             affinity_strategy: self.affinity_strategy,
             codemode: self.codemode.update_from_env(),
+            drain_time_s: var("ARION_DRAIN_TIME_S")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .or(opt.drain_time_s)
+                .unwrap_or(self.drain_time_s),
         }
     }
 
@@ -147,6 +161,9 @@ impl Runtime {
     }
     pub fn num_cpus(&self) -> usize {
         self.num_cpus.get()
+    }
+    pub fn drain_time(&self) -> Duration {
+        Duration::from_secs(self.drain_time_s)
     }
 }
 
@@ -287,6 +304,7 @@ impl Default for Runtime {
             max_io_events_per_tick: None,
             affinity_strategy: None,
             codemode: CodeModeRuntime::default(),
+            drain_time_s: DEFAULT_DRAIN_TIME_S,
         }
     }
 }
@@ -416,6 +434,7 @@ mod tests {
             max_io_events_per_tick: None,
             clusters_manager_queue_length: None,
             core_ids: None,
+            drain_time_s: None,
         };
         let updated_runtime = runtime.update_from_env_and_options(&options);
 
