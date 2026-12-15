@@ -86,7 +86,9 @@ filters or backends. Tokens are stripped after validation unless
 `forward: true` is set.
 
 For rotating keys, use `remote_jwks` with an `http_uri` naming a configured
-cluster. See the [JWT reference](https://arion-gateway.dev/reference/filters/http/jwt-authn/)
+cluster. JWKS entries must use asymmetric keys (RSA >= 2048 bits, EC or OKP;
+symmetric `oct` keys are rejected) and `nbf` claims are enforced when present.
+See the [JWT reference](https://arion-gateway.dev/reference/filters/http/jwt-authn/)
 for its fields and supported requirements.
 
 ## HTTP RBAC and Cedar

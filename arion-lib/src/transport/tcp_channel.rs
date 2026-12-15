@@ -32,9 +32,8 @@ use crate::{
     utils::instrumented_stream::InstrumentedStream,
 };
 use futures::future::BoxFuture;
-use rustls::ClientConfig;
+use rustls::{ClientConfig, pki_types::ServerName};
 use tokio_rustls::TlsConnector;
-use webpki::types::ServerName;
 
 #[derive(Debug, Clone)]
 pub struct TcpChannelConnector {

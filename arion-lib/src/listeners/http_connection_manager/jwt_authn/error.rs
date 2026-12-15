@@ -32,6 +32,12 @@ pub enum JwkError {
     #[error("No alg in JWK")]
     NoAlgInJwk,
 
+    #[error("Symmetric JWK keys (kty=oct) are not allowed")]
+    SymmetricKeyNotAllowed,
+
+    #[error("Weak RSA key: {0} bits (minimum 2048)")]
+    WeakRsaKey(usize),
+
     #[error("Missing keys array")]
     MissingKeysArray,
 

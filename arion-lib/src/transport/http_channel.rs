@@ -57,13 +57,12 @@ use {crate::get_shard_id, arion_metrics::metrics::clusters, opentelemetry::KeyVa
 
 use pingora_timeout::fast_timeout::fast_timeout;
 use pretty_duration::pretty_duration;
-use rustls::ClientConfig;
+use rustls::{ClientConfig, pki_types::ServerName};
 #[cfg(feature = "metrics")]
 use smallvec::SmallVec;
 use smol_str::ToSmolStr;
 use std::{io, mem, time::Duration};
 use tracing::debug;
-use webpki::types::ServerName;
 
 #[cfg(feature = "metrics")]
 use scopeguard::defer;

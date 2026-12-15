@@ -154,6 +154,21 @@ features set to non-default values fail conversion. Both snake_case and
 camelCase protobuf field names are accepted. Top-level wrapper keys are less
 strict: unknown keys are ignored, so check their spelling carefully.
 
+### TLS defaults and key exchange
+
+Listener and upstream cluster TLS transport sockets default to a minimum of
+**TLS 1.3** (including when Envoy `tls_minimum_protocol_version` is unset or
+`TLS_AUTO`), preferring `X25519MLKEM768` hybrid post-quantum key exchange by
+default. Set `tls_minimum_protocol_version: TLSv1_2` explicitly when talking to
+peers that only support TLS 1.2.
+
+`tls_params.ecdh_curves` accepts `X25519MLKEM768`, `SecP256r1MLKEM768`,
+`X25519`, `P-256` (`prime256v1`/`secp256r1`) and `P-384` (`secp384r1`). On
+listeners, `rustls` treats `ecdh_curves` as an allow-list and selects the first
+supported group in the client's order (list only hybrid groups to require
+post-quantum key exchange); on upstream clusters, the order sets Arion's
+preference.
+
 For full fields and flags, see the website's
 [file format](https://arion-gateway.dev/reference/configuration/file-format/),
 [CLI](https://arion-gateway.dev/reference/configuration/cli/),

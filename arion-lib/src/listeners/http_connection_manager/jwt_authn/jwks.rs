@@ -21,7 +21,7 @@ use arion_configuration::config::{
 };
 use http::{Method, StatusCode, request};
 use http_body_util::BodyExt;
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::Jwk};
+use jsonwebtoken::{Algorithm, AlgorithmFamily, DecodingKey, DecodingKeyKind, Validation, jwk::Jwk};
 use tracing::error;
 use triomphe::Arc;
 
@@ -44,6 +44,7 @@ pub fn parse_jwks(
             let key_alg = jwk.common.key_algorithm.ok_or(JwkError::NoAlgInJwk)?;
             let alg = Algorithm::from_str(&key_alg.to_string())?;
             let decoding_key = DecodingKey::from_jwk(&jwk)?;
+            validate_jwk_key(&decoding_key)?;
             let validation = build_validation(alg, provider);
             keys.insert(kid, Arc::new(ValidationKey { decoding_key, validation }));
         }
@@ -109,6 +110,7 @@ pub fn build_validation(alg: Algorithm, provider: &JwtProvider) -> Validation {
 
     validation.leeway = u64::from(provider.clock_skew_seconds);
     validation.validate_exp = true;
+    validation.validate_nbf = true;
 
     if !provider.issuer.is_empty() {
         validation.required_spec_claims.insert("iss".into());
@@ -124,4 +126,77 @@ pub fn build_validation(alg: Algorithm, provider: &JwtProvider) -> Validation {
     }
 
     validation
+}
+
+const MIN_RSA_MODULUS_BITS: usize = 2048;
+
+fn validate_jwk_key(decoding_key: &DecodingKey) -> Result<(), JwkError> {
+    if decoding_key.family() == AlgorithmFamily::Hmac {
+        return Err(JwkError::SymmetricKeyNotAllowed);
+    }
+    if let DecodingKeyKind::RsaModulusExponent { n, .. } = decoding_key.kind() {
+        let bits =
+            n.iter().position(|&b| b != 0).map_or(0, |idx| (n.len() - idx) * 8 - (n[idx].leading_zeros() as usize));
+        if bits < MIN_RSA_MODULUS_BITS {
+            return Err(JwkError::WeakRsaKey(bits));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use arion_configuration::config::core::DataSource;
+    use arion_configuration::config::network_filters::http_connection_manager::http_filters::jwt::JwksSourceSpecifier;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    pub(in crate::listeners::http_connection_manager::jwt_authn) fn test_provider(
+        issuer: &str,
+        jwks: &str,
+    ) -> JwtProvider {
+        JwtProvider {
+            issuer: issuer.into(),
+            audiences: vec![],
+            subjects: None,
+            forward: false,
+            from_headers: vec![],
+            from_params: vec![],
+            from_cookies: vec![],
+            forward_payload_header: None,
+            pad_forward_payload_header: false,
+            payload_in_metadata: None,
+            header_in_metadata: None,
+            failed_status_in_metadata: None,
+            clock_skew_seconds: 0,
+            clear_route_cache: false,
+            claim_to_headers: vec![],
+            jwks_source_specifier: JwksSourceSpecifier::LocalJwks(DataSource::InlineString(jwks.into())),
+        }
+    }
+
+    #[test]
+    fn rejects_symmetric_and_weak_rsa_jwks_and_enables_nbf() {
+        let provider = test_provider("", "");
+        assert!(build_validation(Algorithm::RS256, &provider).validate_nbf);
+
+        let symmetric_oct = br#"{"keys":[{"kty":"oct","kid":"k1","alg":"HS256","k":"c2VjcmV0"}]}"#;
+        assert!(matches!(parse_jwks(symmetric_oct, &provider), Err(JwkError::SymmetricKeyNotAllowed)));
+
+        let mislabeled_oct = br#"{"keys":[{"kty":"oct","kid":"k1","alg":"RS256","k":"c2VjcmV0"}]}"#;
+        assert!(matches!(parse_jwks(mislabeled_oct, &provider), Err(JwkError::SymmetricKeyNotAllowed)));
+
+        let bad_b64_rsa = br#"{"keys":[{"kty":"RSA","kid":"k1","alg":"RS256","e":"AQAB","n":"%%%"}]}"#;
+        assert!(matches!(parse_jwks(bad_b64_rsa, &provider), Err(JwkError::JsonWebToken(_))));
+
+        let weak_n = URL_SAFE_NO_PAD.encode([0x80_u8; 128]);
+        let weak_rsa_jwks =
+            format!(r#"{{"keys":[{{"kty":"RSA","kid":"k1","alg":"RS256","e":"AQAB","n":"{weak_n}"}}]}}"#);
+        assert!(matches!(parse_jwks(weak_rsa_jwks.as_bytes(), &provider), Err(JwkError::WeakRsaKey(1024))));
+
+        let strong_n = URL_SAFE_NO_PAD.encode([0x80_u8; 256]);
+        let strong_rsa_jwks =
+            format!(r#"{{"keys":[{{"kty":"RSA","kid":"k1","alg":"RS256","e":"AQAB","n":"{strong_n}"}}]}}"#);
+        assert!(parse_jwks(strong_rsa_jwks.as_bytes(), &provider).is_ok());
+    }
 }

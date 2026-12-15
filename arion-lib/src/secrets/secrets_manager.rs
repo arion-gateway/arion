@@ -31,14 +31,13 @@ use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap as HashMap;
 use rustls::{
     RootCertStore,
-    pki_types::{CertificateDer, PrivateKeyDer},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName},
 };
 use rustls_pemfile::{certs, pkcs8_private_keys};
 use serde::Serialize;
 use smol_str::{SmolStr, ToSmolStr, format_smolstr};
 use std::sync::Arc as StdArc;
 use tracing::{debug, warn};
-use webpki::types::ServerName;
 use x509_parser::extensions::GeneralName;
 
 #[derive(Clone, Debug)]

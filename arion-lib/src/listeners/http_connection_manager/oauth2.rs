@@ -18,7 +18,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use aws_lc_rs::{aead, constant_time, digest, hmac};
+use aws_lc_rs::{aead, constant_time, hkdf, hmac};
 use base64::{
     Engine,
     prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD},
@@ -112,10 +112,18 @@ impl OAuth2FilterBuilder {
         oauth2::TokenUrl::new(self.config.token_endpoint.uri.clone())
             .map_err(|err| format!("invalid OAuth2 token_endpoint URI: {err}"))?;
 
-        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_version_min(reqwest::tls::Version::TLS_1_3)
+            .build()?;
         let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, self.config.credentials.hmac_secret.as_bytes());
-        let token_key_bytes = digest::digest(&digest::SHA256, self.config.credentials.hmac_secret.as_bytes());
-        let unbound_key = aead::UnboundKey::new(&aead::AES_256_GCM, token_key_bytes.as_ref())
+        let mut token_key_bytes = [0_u8; 32];
+        hkdf::Salt::new(hkdf::HKDF_SHA256, &[])
+            .extract(self.config.credentials.hmac_secret.as_bytes())
+            .expand(&[b"arion-oauth2-token-encryption-v1"], hkdf::HKDF_SHA256)
+            .and_then(|okm| okm.fill(&mut token_key_bytes))
+            .map_err(|err| format!("failed to derive OAuth2 AES-256-GCM key: {err}"))?;
+        let unbound_key = aead::UnboundKey::new(&aead::AES_256_GCM, &token_key_bytes)
             .map_err(|err| format!("failed to initialize OAuth2 AES-256-GCM key: {err}"))?;
         let token_cipher = aead::LessSafeKey::new(unbound_key);
 
