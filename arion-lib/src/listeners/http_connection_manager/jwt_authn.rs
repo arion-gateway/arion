@@ -24,7 +24,10 @@ use std::{
     borrow::{Borrow, Cow},
     collections::HashMap,
     str::FromStr,
-    sync::Arc as StdArc,
+    sync::{
+        Arc as StdArc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 use triomphe::Arc;
@@ -86,6 +89,7 @@ type ValidationKeyMap = Asset<HashMap<Kid, Arc<ValidationKey>, ahash::RandomStat
 
 #[derive(Debug)]
 struct ProviderContext {
+    id: u64,
     /// Valid keys from static config or remote endpoint derived from Jwk
     key_map: ArcSwap<ValidationKeyMap>,
 }
@@ -153,9 +157,13 @@ pub struct JwtAuthenticationBuilder {
 }
 
 struct JwtCachedEntry {
+    provider_id: u64,
+    token_prefix: Box<str>,
     header: Header,
     jwt: TokenData<JwtClaims>,
 }
+
+static NEXT_PROVIDER_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static JWT_CACHE: moka::sync::Cache<String, Arc<JwtCachedEntry>, ahash::RandomState> =
@@ -198,7 +206,10 @@ impl JwtAuthenticationBuilder {
                     }
                     providers.insert(
                         provider.to_owned(),
-                        Arc::new(ProviderContext { key_map: ArcSwap::new(StdArc::new(keys)) }),
+                        Arc::new(ProviderContext {
+                            id: NEXT_PROVIDER_ID.fetch_add(1, Ordering::Relaxed),
+                            key_map: ArcSwap::new(StdArc::new(keys)),
+                        }),
                     );
                 },
                 Err(e) => {
@@ -484,48 +495,44 @@ impl JwtAuthentication {
     }
 
     async fn decode_jwt_token(&self, token: &str, provider_name: &str) -> Result<Arc<JwtCachedEntry>, JwkError> {
-        // using the last part of the token as the cache key improves lookup performance significantly
-        //
-        let cache_key = match token.rsplit_once('.') {
-            Some((_, signature)) => signature,
-            None => token,
-        };
-
-        if let Some(result) = JWT_CACHE.with(|cache| cache.get(cache_key)) {
-            return Ok(result);
+        let context = self.inner.context.providers.get(provider_name);
+        let split = token.rsplit_once('.');
+        if let Some(context) = context
+            && let Some((prefix, signature)) = split
+            && let Some(entry) = JWT_CACHE.with(|cache| cache.get(signature))
+            && entry.provider_id == context.id
+            && entry.token_prefix.as_ref() == prefix
+        {
+            return Ok(entry);
         }
 
-        // decode the header token...
         let header = decode_header(token).inspect_err(|err| {
             info!(target: "jwt", "failed to decode token header: {err}");
         })?;
 
-        // get the validation_key for this provider...
-        //
+        let provider_config = self
+            .inner
+            .config
+            .providers
+            .get(provider_name)
+            .ok_or_else(|| JwkError::NoProviderFound(provider_name.into()))?;
+        let context = context.ok_or(JwkError::NoValidationKey)?;
 
-        let provider_config =
-            self.inner.config.providers.get(provider_name).ok_or(JwkError::NoProviderFound(provider_name.into()))?;
+        let kid_ref = header.kid.as_ref().map(|kid| KidStr::ref_cast(kid));
+        let validation_key = match context.validation_key_lookup(kid_ref, provider_name, provider_config).await {
+            Some(Asset::Permanent(key) | Asset::Expiring((key, _))) => key,
+            Some(Asset::Pending) | None => return Err(JwkError::NoValidationKey),
+        };
 
-        let validation_key = match self.inner.context.providers.get(provider_name) {
-            Some(context) => {
-                let kid_ref = header.kid.as_ref().map(|kid| KidStr::ref_cast(kid));
-                match context.validation_key_lookup(kid_ref, provider_name, provider_config).await {
-                    Some(Asset::Permanent(key) | Asset::Expiring((key, _))) => Ok(key),
-                    Some(Asset::Pending) | None => Err(JwkError::NoValidationKey),
-                }
-            },
-            None => Err(JwkError::NoValidationKey),
-        }?;
+        let jwt = decode(token, &validation_key.decoding_key, &validation_key.validation)?;
+        let (prefix, signature) = split.unwrap_or(("", ""));
+        let res = Arc::new(JwtCachedEntry { provider_id: context.id, token_prefix: prefix.into(), header, jwt });
 
-        // finally decode the JWT token...
-        let res = Arc::new(JwtCachedEntry {
-            header,
-            jwt: decode(token, &validation_key.decoding_key, &validation_key.validation)?,
-        });
-
-        JWT_CACHE.with(|cache| {
-            cache.insert(cache_key.to_owned(), Arc::clone(&res));
-        });
+        if !signature.is_empty() {
+            JWT_CACHE.with(|cache| {
+                cache.insert(signature.to_owned(), Arc::clone(&res));
+            });
+        }
         Ok(res)
     }
 
@@ -640,5 +647,68 @@ impl JwtAuthentication {
                 .with_body(msg.to_owned())
                 .into_response(ver),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_rs::{
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
+    };
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use jsonwebtoken::{Algorithm, EncodingKey};
+
+    fn ed25519_jwk_and_encoding_key(kid: &str) -> (String, EncodingKey) {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let x = URL_SAFE_NO_PAD.encode(kp.public_key().as_ref());
+        let jwks = format!(r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","kid":"{kid}","alg":"EdDSA","x":"{x}"}}]}}"#);
+        (jwks, EncodingKey::from_ed_der(pkcs8.as_ref()))
+    }
+
+    #[tokio::test]
+    async fn cache_is_isolated_per_provider_and_nbf_is_enforced() {
+        let (jwks_a, key_a) = ed25519_jwk_and_encoding_key("k1");
+        let (jwks_b, _) = ed25519_jwk_and_encoding_key("k1");
+
+        let mut providers = HashMap::new();
+        providers.insert("prov_a".into(), Arc::new(jwks::tests::test_provider("https://a.example", &jwks_a)));
+        providers.insert("prov_b".into(), Arc::new(jwks::tests::test_provider("https://b.example", &jwks_b)));
+
+        let filter = JwtAuthenticationBuilder::new(JwtAuthenticationConfig { providers, rules: vec![] }).build();
+
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some("k1".into());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+        let valid_for_a = jsonwebtoken::encode(
+            &header,
+            &serde_json::json!({ "iss": "https://a.example", "exp": now + 300, "nbf": now }),
+            &key_a,
+        )
+        .unwrap();
+        assert!(filter.decode_jwt_token(&valid_for_a, "prov_a").await.is_ok());
+        assert!(filter.decode_jwt_token(&valid_for_a, "prov_b").await.is_err());
+
+        // Tampered payload reusing a cached signature must not hit the cache.
+        let (_, valid_sig) = valid_for_a.rsplit_once('.').unwrap();
+        let forged_token = jsonwebtoken::encode(
+            &header,
+            &serde_json::json!({ "iss": "https://a.example", "sub": "admin", "exp": now + 300 }),
+            &key_a,
+        )
+        .unwrap();
+        let (forged_prefix, _) = forged_token.rsplit_once('.').unwrap();
+        assert!(filter.decode_jwt_token(&format!("{forged_prefix}.{valid_sig}"), "prov_a").await.is_err());
+
+        let future_nbf = jsonwebtoken::encode(
+            &header,
+            &serde_json::json!({ "iss": "https://a.example", "exp": now + 600, "nbf": now + 300 }),
+            &key_a,
+        )
+        .unwrap();
+        assert!(filter.decode_jwt_token(&future_nbf, "prov_a").await.is_err());
     }
 }

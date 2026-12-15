@@ -33,8 +33,8 @@ use crate::clusters::{
 use arion_configuration::config::cluster::{
     Cluster as ClusterConfig, ClusterDiscoveryType, ClusterLoadAssignment as ClusterLoadAssignmentConfig, HealthCheck,
 };
+use rustls::pki_types::ServerName;
 use tracing::debug;
-use webpki::types::ServerName;
 
 use super::health::HealthStatus;
 use crate::{

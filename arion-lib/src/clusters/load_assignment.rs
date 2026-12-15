@@ -28,9 +28,9 @@ use arion_configuration::config::cluster::{
     StandardLbPolicy,
 };
 use http::uri::Authority;
+use rustls::pki_types::ServerName;
 use tracing::debug;
 use typed_builder::TypedBuilder;
-use webpki::types::ServerName;
 
 use super::{
     balancers::{

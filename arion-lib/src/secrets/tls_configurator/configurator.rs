@@ -18,7 +18,7 @@
 //
 //
 
-use super::tls_configurator_builder::{WantsToBuildClient, WantsToBuildServer};
+use super::tls_configurator_builder::{TlsCryptoOptions, WantsToBuildClient, WantsToBuildServer};
 use crate::{
     Result, SecretManager,
     secrets::{
@@ -31,64 +31,50 @@ use arion_configuration::config::{
     cluster::{TlsConfig as TlsClientConfig, TlsSecret},
     listener::TlsConfig as TlsServerConfig,
     secret::{TlsCertificate as TlsCertificateConfig, TrustChainVerification},
-    transport::{CommonTlsValidationContext, Secrets, TlsVersion},
+    transport::{CommonTlsValidationContext, KeyExchangeGroup, Secrets, TlsParameters, TlsVersion},
 };
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
-    client::danger::ServerCertVerifier,
-    crypto::KeyProvider,
+    crypto::{CryptoProvider, aws_lc_rs},
     pki_types::{CertificateDer, PrivateKeyDer},
     version::{TLS12, TLS13},
 };
-use rustls_platform_verifier::Verifier;
 use smol_str::SmolStr;
 use std::{borrow::Cow, collections::HashMap, result::Result as StdResult, sync::Arc as StdArc};
 use str_utils::ToLowercase;
 use tracing::{debug, info, warn};
 
-pub fn get_crypto_key_provider() -> Result<&'static dyn KeyProvider> {
-    rustls::crypto::CryptoProvider::get_default()
-        .map(|p| p.key_provider)
-        .ok_or("Unable to get rustls crypto provider".into())
-}
+fn build_crypto_options(parameters: &TlsParameters) -> Result<TlsCryptoOptions> {
+    let supported_versions = parameters
+        .supported_version()
+        .iter()
+        .map(|version| match version {
+            TlsVersion::TLSv1_2 => &TLS12,
+            TlsVersion::TLSv1_3 => &TLS13,
+        })
+        .collect();
 
-#[allow(dead_code)]
-#[derive(Debug)]
-struct IgnoreCertVerifier(Verifier);
+    let default_provider =
+        CryptoProvider::get_default().ok_or_else(|| crate::Error::from("Unable to get rustls crypto provider"))?;
+    let crypto_provider = if parameters.ecdh_curves.is_empty() {
+        StdArc::clone(default_provider)
+    } else {
+        let mut provider = (**default_provider).clone();
+        provider.kx_groups = parameters
+            .ecdh_curves
+            .iter()
+            .map(|group| match group {
+                KeyExchangeGroup::X25519MLKEM768 => aws_lc_rs::kx_group::X25519MLKEM768,
+                KeyExchangeGroup::SecP256r1MLKEM768 => aws_lc_rs::kx_group::SECP256R1MLKEM768,
+                KeyExchangeGroup::X25519 => aws_lc_rs::kx_group::X25519,
+                KeyExchangeGroup::P256 => aws_lc_rs::kx_group::SECP256R1,
+                KeyExchangeGroup::P384 => aws_lc_rs::kx_group::SECP384R1,
+            })
+            .collect();
+        StdArc::new(provider)
+    };
 
-impl ServerCertVerifier for IgnoreCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: &rustls::pki_types::ServerName<'_>,
-        _: &[u8],
-        _: rustls::pki_types::UnixTime,
-    ) -> StdResult<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> StdResult<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> StdResult<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.supported_verify_schemes()
-    }
+    Ok(TlsCryptoOptions { supported_versions, crypto_provider })
 }
 
 #[derive(Debug, Clone)]
@@ -211,7 +197,7 @@ impl TlsConfigurator<ClientConfig, WantsToBuildClient> {
     pub fn update(self, secret_id: &str, secret: &TransportSecret) -> Result<Self> {
         let TlsContextBuilder { state } = self.context_builder;
         let WantsToBuildClient {
-            supported_versions,
+            crypto,
             validation_context_secret_id,
             certificate_store,
             certificate_secret_id,
@@ -223,7 +209,7 @@ impl TlsConfigurator<ClientConfig, WantsToBuildClient> {
             TransportSecret::Certificate(certificate) => {
                 if Some(secret_id) == certificate_secret_id.as_deref() {
                     let client_cert: ClientCert = certificate.as_ref().to_owned().into();
-                    TlsContextBuilder::with_supported_versions(supported_versions)
+                    TlsContextBuilder::with_crypto(crypto)
                         .with_client_certificate_store(validation_context_secret_id, certificate_store)
                         .with_client_certificate(certificate_secret_id, StdArc::new(client_cert))
                         .with_sni(sni)
@@ -237,7 +223,7 @@ impl TlsConfigurator<ClientConfig, WantsToBuildClient> {
             TransportSecret::ValidationContext(cert_store) => {
                 if Some(secret_id) == validation_context_secret_id.as_deref() {
                     let cert_store = cert_store.as_ref().clone().into();
-                    let builder = TlsContextBuilder::with_supported_versions(supported_versions)
+                    let builder = TlsContextBuilder::with_crypto(crypto)
                         .with_client_certificate_store(validation_context_secret_id, cert_store);
                     if let Some(client_certificate) = client_certificate {
                         builder.with_client_certificate(certificate_secret_id, client_certificate)
@@ -263,7 +249,7 @@ impl TlsConfigurator<ServerConfig, WantsToBuildServer> {
     pub fn update(self, secret_id: &str, secret: &TransportSecret) -> Result<Self> {
         let TlsContextBuilder { state } = self.context_builder;
         let WantsToBuildServer {
-            supported_versions,
+            crypto,
             validation_context_secret_id,
             certificate_store,
             mut server_ids_and_certificates,
@@ -276,7 +262,7 @@ impl TlsConfigurator<ServerConfig, WantsToBuildServer> {
                     let server_cert: ServerCert = certificate.as_ref().to_owned().try_into()?;
                     secret.server_cert = server_cert;
 
-                    let builder = TlsContextBuilder::with_supported_versions(supported_versions);
+                    let builder = TlsContextBuilder::with_crypto(crypto);
 
                     if let Some(certificate_store) = certificate_store {
                         builder.with_server_certificate_store(validation_context_secret_id, certificate_store)
@@ -295,7 +281,7 @@ impl TlsConfigurator<ServerConfig, WantsToBuildServer> {
             TransportSecret::ValidationContext(cert_store) => {
                 if Some(secret_id) == validation_context_secret_id.as_deref() {
                     let cert_store = StdArc::clone(&cert_store.store);
-                    TlsContextBuilder::with_supported_versions(supported_versions)
+                    TlsContextBuilder::with_crypto(crypto)
                         .with_server_certificate_store(validation_context_secret_id, cert_store)
                         .with_certificates(server_ids_and_certificates)
                         .with_client_authentication(require_client_cert)?
@@ -318,16 +304,8 @@ impl TryFrom<(TlsServerConfig, &SecretManager)> for TlsConfigurator<ServerConfig
     fn try_from((config, secret_manager): (TlsServerConfig, &SecretManager)) -> StdResult<Self, Self::Error> {
         let require_client_cert = config.require_client_certificate;
         let common_context = config.common_tls_context;
-        let supported_versions = common_context
-            .parameters
-            .supported_version()
-            .iter()
-            .map(|version| match version {
-                TlsVersion::TLSv1_2 => &TLS12,
-                TlsVersion::TLSv1_3 => &TLS13,
-            })
-            .collect();
-        debug!("DownstreamTlsContext : Selected TLS versions {supported_versions:?}");
+        let crypto = build_crypto_options(&common_context.parameters)?;
+        debug!("DownstreamTlsContext : Selected TLS versions {:?}", crypto.supported_versions);
         let (certificate_store_secret_id, certificate_store) =
             TlsConfigurator::create_certificate_store(secret_manager, common_context.validation_context)?;
 
@@ -360,7 +338,7 @@ impl TryFrom<(TlsServerConfig, &SecretManager)> for TlsConfigurator<ServerConfig
             },
         };
 
-        let ctx_builder = TlsContextBuilder::with_supported_versions(supported_versions);
+        let ctx_builder = TlsContextBuilder::with_crypto(crypto);
         let ctx_builder = if let Some(certificate_store) = certificate_store {
             ctx_builder.with_server_certificate_store(certificate_store_secret_id.map(SmolStr::into), certificate_store)
         } else {
@@ -383,16 +361,8 @@ impl TryFrom<(TlsClientConfig, &SecretManager)> for TlsConfigurator<ClientConfig
 
     fn try_from((context, secret_manager): (TlsClientConfig, &SecretManager)) -> StdResult<Self, Self::Error> {
         let sni = context.sni;
-        let supported_versions = context
-            .parameters
-            .supported_version()
-            .iter()
-            .map(|version| match version {
-                TlsVersion::TLSv1_2 => &TLS12,
-                TlsVersion::TLSv1_3 => &TLS13,
-            })
-            .collect();
-        debug!("DownstreamTlsContext : Selected TLS versions {supported_versions:?}");
+        let crypto = build_crypto_options(&context.parameters)?;
+        debug!("UpstreamTlsContext : Selected TLS versions {:?}", crypto.supported_versions);
 
         let trust_chain_verification = match context.validation_context.as_ref() {
             Some(CommonTlsValidationContext::ValidationContext(validation_context)) => {
@@ -416,7 +386,7 @@ impl TryFrom<(TlsClientConfig, &SecretManager)> for TlsConfigurator<ClientConfig
         let Some(certificate_store) = certificate_store else {
             return Err("UpstreamContext : no TLS validation options found".into());
         };
-        let ctx_builder = TlsContextBuilder::with_supported_versions(supported_versions)
+        let ctx_builder = TlsContextBuilder::with_crypto(crypto)
             .with_client_certificate_store(certificate_store_secret_id.map(SmolStr::into), certificate_store);
 
         let ctx_builder = if let Some(client_certificate) = client_certificate {
@@ -588,7 +558,7 @@ mod tests {
     use crate::secrets::no_cert_verification::NoCertificateVerification;
     use arion_configuration::config::{
         secret::{Secret, Type},
-        transport::{CommonTlsContext, TlsParameters},
+        transport::CommonTlsContext,
     };
     use rustls::{ClientConnection, ServerConnection, pki_types::ServerName};
 
@@ -633,13 +603,13 @@ mod tests {
     }
 
     // An IP address as `server_name` sends no SNI.
-    fn served_certificate(server_config: &StdArc<ServerConfig>, server_name: &str) -> CertificateDer<'static> {
-        let client_config = ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(StdArc::new(NoCertificateVerification {}))
-            .with_no_client_auth();
+    fn handshake_with_client(
+        client_config: &StdArc<ClientConfig>,
+        server_config: &StdArc<ServerConfig>,
+        server_name: &str,
+    ) -> ClientConnection {
         let server_name = ServerName::try_from(server_name.to_owned()).unwrap();
-        let mut client = ClientConnection::new(StdArc::new(client_config), server_name).unwrap();
+        let mut client = ClientConnection::new(StdArc::clone(client_config), server_name).unwrap();
         let mut server = ServerConnection::new(StdArc::clone(server_config)).unwrap();
 
         for _ in 0..8 {
@@ -666,7 +636,26 @@ mod tests {
             }
         }
         assert!(!client.is_handshaking() && !server.is_handshaking(), "handshake did not complete");
-        client.peer_certificates().unwrap().first().unwrap().clone().into_owned()
+        client
+    }
+
+    fn untrusted_client_config() -> StdArc<ClientConfig> {
+        StdArc::new(
+            ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(StdArc::new(NoCertificateVerification {}))
+                .with_no_client_auth(),
+        )
+    }
+
+    fn served_certificate(server_config: &StdArc<ServerConfig>, server_name: &str) -> CertificateDer<'static> {
+        handshake_with_client(&untrusted_client_config(), server_config, server_name)
+            .peer_certificates()
+            .unwrap()
+            .first()
+            .unwrap()
+            .clone()
+            .into_owned()
     }
 
     #[test]
@@ -720,5 +709,66 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn default_tls13_and_ecdh_curves_across_listener_cluster_and_rotation() {
+        _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let default_client = untrusted_client_config();
+        let negotiate = |client: &StdArc<ClientConfig>, server: &StdArc<ServerConfig>| {
+            let conn = handshake_with_client(client, server, "specific.example.com");
+            (conn.protocol_version(), conn.negotiated_key_exchange_group().map(rustls::crypto::SupportedKxGroup::name))
+        };
+
+        let default_server = server_config_with(&[SPECIFIC]);
+        assert_eq!(
+            negotiate(&default_client, &default_server),
+            (Some(rustls::ProtocolVersion::TLSv1_3), Some(rustls::NamedGroup::X25519MLKEM768))
+        );
+
+        // Listener allow-list override persists across SDS secret rotation.
+        let secret =
+            |name: &str| Secret { name: "listener-cert".into(), kind: Type::TlsCertificate(tls_certificate(name)) };
+        let mut secret_manager = SecretManager::new();
+        secret_manager.add(&secret(WILDCARD)).unwrap();
+        let listener_cfg = TlsServerConfig {
+            require_client_certificate: false,
+            common_tls_context: CommonTlsContext {
+                parameters: TlsParameters { ecdh_curves: vec![KeyExchangeGroup::X25519], ..TlsParameters::default() },
+                secrets: Secrets::SdsConfig(vec!["listener-cert".into()]),
+                validation_context: None,
+            },
+        };
+        let configurator = TlsConfigurator::<ServerConfig, _>::try_from((listener_cfg, &secret_manager)).unwrap();
+        assert_eq!(
+            negotiate(&default_client, &configurator.server_config()),
+            (Some(rustls::ProtocolVersion::TLSv1_3), Some(rustls::NamedGroup::X25519))
+        );
+        let rotated = configurator.update("listener-cert", &secret_manager.add(&secret(SPECIFIC)).unwrap()).unwrap();
+        assert_eq!(
+            negotiate(&default_client, &rotated.server_config()),
+            (Some(rustls::ProtocolVersion::TLSv1_3), Some(rustls::NamedGroup::X25519))
+        );
+
+        // Cluster (upstream client) preference order selects P-256 against the default listener.
+        let validation_ctx = serde_json::from_value(serde_json::json!({
+            "trusted_ca": { "path": format!("{SNI_TEST_CERTS}/{SPECIFIC}.cert.pem") },
+            "trust_chain_verification": "AcceptUntrusted",
+        }))
+        .unwrap();
+        let upstream_cfg = TlsClientConfig {
+            sni: "specific.example.com".into(),
+            parameters: TlsParameters { ecdh_curves: vec![KeyExchangeGroup::P256], ..TlsParameters::default() },
+            secret: None,
+            validation_context: Some(CommonTlsValidationContext::ValidationContext(validation_ctx)),
+        };
+        let upstream_client = StdArc::new(
+            TlsConfigurator::<ClientConfig, _>::try_from((upstream_cfg, &SecretManager::new())).unwrap().into_inner(),
+        );
+        assert_eq!(
+            negotiate(&upstream_client, &default_server),
+            (Some(rustls::ProtocolVersion::TLSv1_3), Some(rustls::NamedGroup::secp256r1))
+        );
     }
 }

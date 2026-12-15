@@ -141,8 +141,6 @@ rmcp                     = { version = "3.5.1", features = ["client", "transport
 rustc-hash               = "1.1.0"
 rustls                   = { version = "0.23", features = ["aws-lc-rs"] }
 rustls-pemfile           = "2.2"
-rustls-platform-verifier = "0.3"
-rustls-webpki            = "0.102"
 schemars                 = { version = "1.2.2", features = ["std", "derive", "chrono04"] }
 scopeguard               = "1.2.0"
 serde                    = { version = "1.0.229", features = ["derive", "rc"] }

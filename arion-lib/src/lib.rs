@@ -109,7 +109,7 @@ pub enum TlsError {
     #[error("verifier builder error: {0}")]
     VerifierBuilder(#[from] rustls::server::VerifierBuilderError),
     #[error("invalid DNS name: {0}")]
-    InvalidDnsName(#[from] webpki::types::InvalidDnsNameError),
+    InvalidDnsName(#[from] rustls::pki_types::InvalidDnsNameError),
     #[error("certificate configuration error: {0}")]
     Certificate(String),
 }
@@ -302,8 +302,8 @@ impl From<rustls::server::VerifierBuilderError> for Error {
     }
 }
 
-impl From<webpki::types::InvalidDnsNameError> for Error {
-    fn from(err: webpki::types::InvalidDnsNameError) -> Self {
+impl From<rustls::pki_types::InvalidDnsNameError> for Error {
+    fn from(err: rustls::pki_types::InvalidDnsNameError) -> Self {
         Self::Tls(TlsError::InvalidDnsName(err))
     }
 }

@@ -24,7 +24,7 @@ use arion_configuration::config::secret::TrustChainVerification;
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion,
     client::WebPkiServerVerifier,
-    crypto::aws_lc_rs::Ticketer,
+    crypto::{CryptoProvider, aws_lc_rs::Ticketer},
     server::{NoServerSessionStorage, ProducesTickets, WebPkiClientVerifier},
     sign::CertifiedKey,
 };
@@ -32,23 +32,29 @@ use smol_str::{SmolStr, ToSmolStr};
 use tracing::{debug, warn};
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
-use super::configurator::{ClientCert, RelaxedResolvesServerCertUsingSni, ServerCert, get_crypto_key_provider};
+use super::configurator::{ClientCert, RelaxedResolvesServerCertUsingSni, ServerCert};
+
+#[derive(Debug, Clone)]
+pub struct TlsCryptoOptions {
+    pub supported_versions: Vec<&'static SupportedProtocolVersion>,
+    pub crypto_provider: StdArc<CryptoProvider>,
+}
 
 #[derive(Debug, Clone)]
 pub struct WantsCertStore {
-    pub supported_versions: Vec<&'static SupportedProtocolVersion>,
+    pub crypto: TlsCryptoOptions,
 }
 
 #[derive(Debug, Clone)]
 pub struct WantsServerCert {
-    supported_versions: Vec<&'static SupportedProtocolVersion>,
+    crypto: TlsCryptoOptions,
     validation_context_secret_id: Option<String>,
     certificate_store: Option<StdArc<RootCertStore>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct WantsClientCert {
-    supported_versions: Vec<&'static SupportedProtocolVersion>,
+    crypto: TlsCryptoOptions,
     validation_context_secret_id: Option<String>,
     certificate_store: StdArc<RootCertStore>,
 }
@@ -86,7 +92,7 @@ impl SecretHolder {
 
 #[derive(Debug, Clone)]
 pub struct WantsToBuildServer {
-    pub supported_versions: Vec<&'static SupportedProtocolVersion>,
+    pub crypto: TlsCryptoOptions,
     pub validation_context_secret_id: Option<String>,
     pub certificate_store: Option<StdArc<RootCertStore>>,
     pub server_ids_and_certificates: Vec<SecretHolder>,
@@ -102,7 +108,7 @@ pub struct WantsToBuildServer {
 
 #[derive(Debug, Clone)]
 pub struct WantsToVerifyClientCert {
-    supported_versions: Vec<&'static SupportedProtocolVersion>,
+    crypto: TlsCryptoOptions,
     validation_context_secret_id: Option<String>,
     certificate_store: Option<StdArc<RootCertStore>>,
     server_ids_and_certificates: Vec<SecretHolder>,
@@ -110,7 +116,7 @@ pub struct WantsToVerifyClientCert {
 
 #[derive(Debug, Clone)]
 pub struct WantsSni {
-    supported_versions: Vec<&'static SupportedProtocolVersion>,
+    crypto: TlsCryptoOptions,
     validation_context_secret_id: Option<String>,
     certificate_store: StdArc<RootCertStore>,
     certificate_secret_id: Option<String>,
@@ -119,7 +125,7 @@ pub struct WantsSni {
 
 #[derive(Debug, Clone)]
 pub struct WantsToBuildClient {
-    pub supported_versions: Vec<&'static SupportedProtocolVersion>,
+    pub crypto: TlsCryptoOptions,
     pub validation_context_secret_id: Option<String>,
     pub certificate_store: StdArc<RootCertStore>,
     pub certificate_secret_id: Option<String>,
@@ -136,10 +142,8 @@ pub struct TlsContextBuilder<S> {
 use crate::{Result, secrets::no_cert_verification::NoCertificateVerification};
 
 impl TlsContextBuilder<()> {
-    pub fn with_supported_versions(
-        supported_versions: Vec<&'static SupportedProtocolVersion>,
-    ) -> TlsContextBuilder<WantsCertStore> {
-        TlsContextBuilder { state: WantsCertStore { supported_versions } }
+    pub fn with_crypto(crypto: TlsCryptoOptions) -> TlsContextBuilder<WantsCertStore> {
+        TlsContextBuilder { state: WantsCertStore { crypto } }
     }
 }
 
@@ -150,7 +154,7 @@ impl TlsContextBuilder<WantsCertStore> {
         certificate_store: StdArc<RootCertStore>,
     ) -> TlsContextBuilder<WantsServerCert> {
         let state = WantsServerCert {
-            supported_versions: self.state.supported_versions,
+            crypto: self.state.crypto,
             validation_context_secret_id: secret_id,
             certificate_store: Some(certificate_store),
         };
@@ -158,11 +162,8 @@ impl TlsContextBuilder<WantsCertStore> {
     }
 
     pub fn with_no_client_auth(self) -> TlsContextBuilder<WantsServerCert> {
-        let state = WantsServerCert {
-            supported_versions: self.state.supported_versions,
-            validation_context_secret_id: None,
-            certificate_store: None,
-        };
+        let state =
+            WantsServerCert { crypto: self.state.crypto, validation_context_secret_id: None, certificate_store: None };
         TlsContextBuilder { state }
     }
 
@@ -171,11 +172,8 @@ impl TlsContextBuilder<WantsCertStore> {
         secret_id: Option<String>,
         certificate_store: StdArc<RootCertStore>,
     ) -> TlsContextBuilder<WantsClientCert> {
-        let state = WantsClientCert {
-            supported_versions: self.state.supported_versions,
-            validation_context_secret_id: secret_id,
-            certificate_store,
-        };
+        let state =
+            WantsClientCert { crypto: self.state.crypto, validation_context_secret_id: secret_id, certificate_store };
         TlsContextBuilder { state }
     }
 }
@@ -187,7 +185,7 @@ impl TlsContextBuilder<WantsServerCert> {
     ) -> TlsContextBuilder<WantsToVerifyClientCert> {
         TlsContextBuilder {
             state: WantsToVerifyClientCert {
-                supported_versions: self.state.supported_versions,
+                crypto: self.state.crypto,
                 validation_context_secret_id: self.state.validation_context_secret_id,
                 certificate_store: self.state.certificate_store,
                 server_ids_and_certificates,
@@ -203,7 +201,7 @@ impl TlsContextBuilder<WantsToVerifyClientCert> {
     ) -> Result<TlsContextBuilder<WantsToBuildServer>> {
         Ok(TlsContextBuilder {
             state: WantsToBuildServer {
-                supported_versions: self.state.supported_versions,
+                crypto: self.state.crypto,
                 validation_context_secret_id: self.state.validation_context_secret_id,
                 certificate_store: self.state.certificate_store,
                 server_ids_and_certificates: self.state.server_ids_and_certificates,
@@ -222,7 +220,7 @@ impl TlsContextBuilder<WantsClientCert> {
     ) -> TlsContextBuilder<WantsSni> {
         TlsContextBuilder {
             state: WantsSni {
-                supported_versions: self.state.supported_versions,
+                crypto: self.state.crypto,
                 certificate_store: self.state.certificate_store,
                 validation_context_secret_id: self.state.validation_context_secret_id,
                 client_certificate: Some(client_certificate),
@@ -233,7 +231,7 @@ impl TlsContextBuilder<WantsClientCert> {
     pub fn with_no_client_auth(self) -> TlsContextBuilder<WantsSni> {
         TlsContextBuilder {
             state: WantsSni {
-                supported_versions: self.state.supported_versions,
+                crypto: self.state.crypto,
                 certificate_store: self.state.certificate_store,
                 validation_context_secret_id: self.state.validation_context_secret_id,
                 client_certificate: None,
@@ -247,7 +245,7 @@ impl TlsContextBuilder<WantsSni> {
     pub fn with_sni(self, sni: String) -> TlsContextBuilder<WantsToBuildClient> {
         TlsContextBuilder {
             state: WantsToBuildClient {
-                supported_versions: self.state.supported_versions,
+                crypto: self.state.crypto,
                 certificate_store: self.state.certificate_store,
                 validation_context_secret_id: self.state.validation_context_secret_id,
                 client_certificate: self.state.client_certificate,
@@ -268,17 +266,20 @@ impl TlsContextBuilder<WantsToBuildServer> {
     }
 
     pub fn build(&self) -> Result<ServerConfig> {
-        let builder = ServerConfig::builder_with_protocol_versions(&self.state.supported_versions.clone());
+        let builder = ServerConfig::builder_with_provider(StdArc::clone(&self.state.crypto.crypto_provider))
+            .with_protocol_versions(&self.state.crypto.supported_versions)?;
 
         let verifier = match (self.state.require_client_cert, &self.state.certificate_store) {
             (true, None) => {
                 return Err("requireClientCertificate is true but no validation_context is configured".into());
             },
-            (true, Some(certificate_store)) => {
-                Some(WebPkiClientVerifier::builder(StdArc::clone(certificate_store)).build()?)
-            },
-            (false, Some(certificate_store)) => {
-                Some(WebPkiClientVerifier::builder(StdArc::clone(certificate_store)).allow_unauthenticated().build()?)
+            (require, Some(certificate_store)) => {
+                let builder = WebPkiClientVerifier::builder_with_provider(
+                    StdArc::clone(certificate_store),
+                    StdArc::clone(&self.state.crypto.crypto_provider),
+                );
+                let builder = if require { builder } else { builder.allow_unauthenticated() };
+                Some(builder.build()?)
             },
             (false, None) => None,
         };
@@ -288,7 +289,7 @@ impl TlsContextBuilder<WantsToBuildServer> {
         } else {
             builder.with_no_client_auth()
         };
-        let provider = get_crypto_key_provider()?;
+        let provider = self.state.crypto.crypto_provider.key_provider;
 
         if let [SecretHolder { server_cert: ServerCert { certs, key, .. }, .. }] =
             self.state.server_ids_and_certificates.as_slice()
@@ -403,11 +404,16 @@ impl TlsContextBuilder<WantsToBuildServer> {
 
 impl TlsContextBuilder<WantsToBuildClient> {
     pub fn build(&self) -> Result<ClientConfig> {
-        let builder = ClientConfig::builder_with_protocol_versions(&self.state.supported_versions.clone());
+        let builder = ClientConfig::builder_with_provider(StdArc::clone(&self.state.crypto.crypto_provider))
+            .with_protocol_versions(&self.state.crypto.supported_versions)?;
 
         let builder = match self.state.trust_chain_verification {
             TrustChainVerification::VerifyTrustChain => {
-                let verifier = WebPkiServerVerifier::builder(StdArc::clone(&self.state.certificate_store)).build()?;
+                let verifier = WebPkiServerVerifier::builder_with_provider(
+                    StdArc::clone(&self.state.certificate_store),
+                    StdArc::clone(&self.state.crypto.crypto_provider),
+                )
+                .build()?;
                 builder.with_webpki_verifier(verifier)
             },
             TrustChainVerification::AcceptUntrusted => {
@@ -422,7 +428,7 @@ impl TlsContextBuilder<WantsToBuildClient> {
 
         if let Some(ClientCert { key, certs: auth_certs }) = self.state.client_certificate.as_deref() {
             debug!("UpstreamContext :  Selected Client Cert");
-            let certs: Vec<webpki::types::CertificateDer<'_>> = auth_certs.as_ref().clone();
+            let certs: Vec<rustls::pki_types::CertificateDer<'_>> = auth_certs.as_ref().clone();
             Ok(builder.with_client_auth_cert(certs, key.clone_key())?)
         } else {
             Ok(builder.with_no_client_auth())
@@ -460,7 +466,11 @@ mod tests {
 
         let server_cert = ServerCert { name: Some("backend".into()), key: StdArc::new(key), certs: StdArc::new(certs) };
 
-        TlsContextBuilder::with_supported_versions(vec![version])
+        let crypto = TlsCryptoOptions {
+            supported_versions: vec![version],
+            crypto_provider: StdArc::clone(CryptoProvider::get_default().unwrap()),
+        };
+        TlsContextBuilder::with_crypto(crypto)
             .with_no_client_auth()
             .with_certificates(vec![SecretHolder::new("backend".into(), server_cert)])
             .with_client_authentication(false)

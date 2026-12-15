@@ -26,7 +26,7 @@ use std::{
 use arion_interner::InternedStr;
 use lru_time_cache::LruCache;
 use ref_cast::RefCast;
-use rustls::ClientConfig;
+use rustls::{ClientConfig, pki_types::ServerName};
 
 use arion_configuration::config::{
     cluster::{ClusterDiscoveryType, HealthCheck, OriginalDstRoutingMethod},
@@ -37,7 +37,6 @@ use arion_http_header::X_ENVOY_ORIGINAL_DST_HOST;
 
 use smol_str::SmolStr;
 use tracing::debug;
-use webpki::types::ServerName;
 
 use triomphe::Arc;
 

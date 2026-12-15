@@ -162,21 +162,71 @@ pub struct CommonTlsContext {
     pub validation_context: Option<CommonTlsValidationContext>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct TlsParameters {
-    #[serde(skip_serializing_if = "is_default_min_tls_version", default = "default_min_tls_version")]
-    pub minimum_protocol_version: TlsVersion,
-    #[serde(skip_serializing_if = "Option::is_none", default = "Default::default")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub minimum_protocol_version: Option<TlsVersion>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub maximum_protocol_version: Option<TlsVersion>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub ecdh_curves: Vec<KeyExchangeGroup>,
 }
 
-fn default_min_tls_version() -> TlsVersion {
-    TlsVersion::TLSv1_2
+impl<'de> Deserialize<'de> for TlsParameters {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Helper {
+            #[serde(default)]
+            minimum_protocol_version: Option<TlsVersion>,
+            #[serde(default)]
+            maximum_protocol_version: Option<TlsVersion>,
+            #[serde(default)]
+            ecdh_curves: Vec<String>,
+        }
+        let Helper { minimum_protocol_version, maximum_protocol_version, ecdh_curves } =
+            Helper::deserialize(deserializer)?;
+        let ecdh_curves = parse_ecdh_curves(&ecdh_curves).map_err(de::Error::custom)?;
+        let params = Self { minimum_protocol_version, maximum_protocol_version, ecdh_curves };
+        params.validate().map_err(de::Error::custom)?;
+        Ok(params)
+    }
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_default_min_tls_version(value: &TlsVersion) -> bool {
-    *value == default_min_tls_version()
+fn parse_ecdh_curves(curves: &[String]) -> Result<Vec<KeyExchangeGroup>, GenericError> {
+    let mut parsed = Vec::new();
+    for curve in curves.iter().flat_map(|entry| entry.split(':')) {
+        let group = curve.parse::<KeyExchangeGroup>().map_err(GenericError::from_msg)?;
+        if !parsed.contains(&group) {
+            parsed.push(group);
+        }
+    }
+    Ok(parsed)
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum KeyExchangeGroup {
+    X25519MLKEM768,
+    SecP256r1MLKEM768,
+    X25519,
+    #[serde(rename = "P-256", alias = "prime256v1", alias = "secp256r1")]
+    P256,
+    #[serde(rename = "P-384", alias = "secp384r1")]
+    P384,
+}
+
+impl FromStr for KeyExchangeGroup {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "X25519MLKEM768" => Ok(Self::X25519MLKEM768),
+            "SecP256r1MLKEM768" => Ok(Self::SecP256r1MLKEM768),
+            "X25519" => Ok(Self::X25519),
+            "P-256" | "prime256v1" | "secp256r1" => Ok(Self::P256),
+            "P-384" | "secp384r1" => Ok(Self::P384),
+            other => Err(format!("unsupported key exchange group \"{other}\"")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -187,20 +237,30 @@ pub enum TlsVersion {
 
 impl TlsParameters {
     pub fn supported_version(&self) -> &'static [TlsVersion] {
-        match self.minimum_protocol_version {
-            // assume that minimum <= maximum
-            TlsVersion::TLSv1_3 => &[TlsVersion::TLSv1_3],
-            TlsVersion::TLSv1_2 => match self.maximum_protocol_version {
-                None | Some(TlsVersion::TLSv1_3) => &[TlsVersion::TLSv1_2, TlsVersion::TLSv1_3],
-                Some(TlsVersion::TLSv1_2) => &[TlsVersion::TLSv1_2],
-            },
+        match (self.minimum_protocol_version, self.maximum_protocol_version) {
+            (Some(TlsVersion::TLSv1_2) | None, Some(TlsVersion::TLSv1_2)) => &[TlsVersion::TLSv1_2],
+            (Some(TlsVersion::TLSv1_2), _) => &[TlsVersion::TLSv1_2, TlsVersion::TLSv1_3],
+            _ => &[TlsVersion::TLSv1_3],
         }
     }
-}
 
-impl Default for TlsParameters {
-    fn default() -> Self {
-        Self { maximum_protocol_version: None, minimum_protocol_version: TlsVersion::TLSv1_2 }
+    fn validate(&self) -> Result<(), GenericError> {
+        if matches!(
+            (self.minimum_protocol_version, self.maximum_protocol_version),
+            (Some(TlsVersion::TLSv1_3), Some(TlsVersion::TLSv1_2))
+        ) {
+            return Err(GenericError::from_msg("minimum TLS version is newer than maximum TLS version"));
+        }
+        if self.maximum_protocol_version == Some(TlsVersion::TLSv1_2)
+            && !self.ecdh_curves.is_empty()
+            && self
+                .ecdh_curves
+                .iter()
+                .all(|g| matches!(g, KeyExchangeGroup::X25519MLKEM768 | KeyExchangeGroup::SecP256r1MLKEM768))
+        {
+            return Err(GenericError::from_msg("post-quantum key exchange groups require TLS 1.3"));
+        }
+        Ok(())
     }
 }
 
@@ -293,6 +353,7 @@ mod envoy_conversions {
     use super::{
         BindDevice, CommonTlsContext, CommonTlsValidationContext, PassTlvMatchType, ProxyProtocolPassThroughTlvs,
         SdsConfig, Secrets, TlsCertificate, TlsParameters, TlsVersion, TlvEntry, UpstreamProxyProtocolConfig,
+        parse_ecdh_curves,
     };
     use crate::config::{cluster, common::*};
     use arion_data_plane_api::envoy_data_plane_api::{
@@ -352,6 +413,18 @@ mod envoy_conversions {
         }
     }
 
+    fn parse_tls_protocol(value: i32) -> Result<Option<TlsVersion>, GenericError> {
+        match EnvoyTlsProtocol::from_i32(value) {
+            Some(EnvoyTlsProtocol::TlsAuto) => Ok(None),
+            Some(EnvoyTlsProtocol::TlSv12) => Ok(Some(TlsVersion::TLSv1_2)),
+            Some(EnvoyTlsProtocol::TlSv13) => Ok(Some(TlsVersion::TLSv1_3)),
+            Some(EnvoyTlsProtocol::TlSv10 | EnvoyTlsProtocol::TlSv11) => {
+                Err(GenericError::from_msg("TLS 1.2 is the minimum supported version"))
+            },
+            None => Err(GenericError::unsupported_variant(format!("[unknown tls protocol variant {value}]"))),
+        }
+    }
+
     impl TryFrom<EnvoyTlsParameters> for TlsParameters {
         type Error = GenericError;
         fn try_from(value: EnvoyTlsParameters) -> Result<Self, Self::Error> {
@@ -367,50 +440,20 @@ mod envoy_conversions {
                 // tls_minimum_protocol_version,
                 // tls_maximum_protocol_version,
                 cipher_suites,
-                ecdh_curves,
+                // ecdh_curves,
                 signature_algorithms,
                 compliance_policies
             )?;
 
-            let tls_minimum_protocol_version = EnvoyTlsProtocol::from_i32(tls_minimum_protocol_version)
-                .ok_or_else(|| {
-                    GenericError::unsupported_variant(format!(
-                        "[unknown tls protocol variant {tls_minimum_protocol_version}]"
-                    ))
-                })
-                .with_node("tls_minimum_protocol_version")?;
-            let minimum_protocol_version = match tls_minimum_protocol_version {
-                EnvoyTlsProtocol::TlsAuto | EnvoyTlsProtocol::TlSv12 => TlsVersion::TLSv1_2,
-                EnvoyTlsProtocol::TlSv13 => TlsVersion::TLSv1_3,
-                EnvoyTlsProtocol::TlSv10 | EnvoyTlsProtocol::TlSv11 => {
-                    return Err(GenericError::from_msg("TLS 1.2 is the minimum supported version"))
-                        .with_node("tls_minimum_protocol_version");
-                },
+            let params = Self {
+                minimum_protocol_version: parse_tls_protocol(tls_minimum_protocol_version)
+                    .with_node("tls_minimum_protocol_version")?,
+                maximum_protocol_version: parse_tls_protocol(tls_maximum_protocol_version)
+                    .with_node("tls_maximum_protocol_version")?,
+                ecdh_curves: parse_ecdh_curves(&ecdh_curves).with_node("ecdh_curves")?,
             };
-            let tls_maximum_protocol_version = EnvoyTlsProtocol::from_i32(tls_maximum_protocol_version)
-                .ok_or_else(|| {
-                    GenericError::unsupported_variant(format!(
-                        "[unknown tls protocol variant {tls_maximum_protocol_version}]"
-                    ))
-                })
-                .with_node("tls_maximum_protocol_version")?;
-            let maximum_protocol_version = match tls_maximum_protocol_version {
-                // if auto just don't set a maximum, in case TLSv1_4 is ever added
-                EnvoyTlsProtocol::TlsAuto => None,
-                EnvoyTlsProtocol::TlSv13 => Some(TlsVersion::TLSv1_3),
-                EnvoyTlsProtocol::TlSv12 => Some(TlsVersion::TLSv1_2),
-                EnvoyTlsProtocol::TlSv10 | EnvoyTlsProtocol::TlSv11 => {
-                    return Err(GenericError::from_msg("TLS 1.2 is the minimum supported version"))
-                        .with_node("tls_maximum_protocol_version");
-                },
-            };
-            if matches!(
-                (minimum_protocol_version, maximum_protocol_version),
-                (TlsVersion::TLSv1_3, Some(TlsVersion::TLSv1_2))
-            ) {
-                return Err(GenericError::from_msg("minimum TLS version is newer than maximum TLS version"));
-            }
-            Ok(Self { minimum_protocol_version, maximum_protocol_version })
+            params.validate()?;
+            Ok(params)
         }
     }
 
@@ -630,5 +673,77 @@ mod envoy_conversions {
             }
             Ok(Self { tlv_type: TlvType::from(r#type as u8), value })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KeyExchangeGroup, TlsParameters, TlsVersion};
+
+    #[test]
+    fn native_tls_parameters_validates_versions_and_ecdh_curves() {
+        let defaults: TlsParameters = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(defaults.supported_version(), &[TlsVersion::TLSv1_3]);
+
+        let max_only_12: TlsParameters = serde_yaml::from_str("maximum_protocol_version: TLSv1_2").unwrap();
+        assert_eq!(max_only_12.supported_version(), &[TlsVersion::TLSv1_2]);
+
+        let with_groups: TlsParameters =
+            serde_yaml::from_str("ecdh_curves: [X25519MLKEM768:X25519, P-256, prime256v1]").unwrap();
+        assert_eq!(
+            with_groups.ecdh_curves,
+            vec![KeyExchangeGroup::X25519MLKEM768, KeyExchangeGroup::X25519, KeyExchangeGroup::P256]
+        );
+
+        serde_yaml::from_str::<TlsParameters>("minimum_protocol_version: TLSv1_3\nmaximum_protocol_version: TLSv1_2")
+            .unwrap_err();
+        serde_yaml::from_str::<TlsParameters>("maximum_protocol_version: TLSv1_2\necdh_curves: [X25519MLKEM768]")
+            .unwrap_err();
+        serde_yaml::from_str::<TlsParameters>("ecdh_curves: [unknown]").unwrap_err();
+    }
+
+    #[cfg(feature = "envoy-conversions")]
+    #[test]
+    fn envoy_tls_parameters_handles_auto_max_only_and_ecdh_curves() {
+        use arion_data_plane_api::envoy_data_plane_api::envoy::extensions::transport_sockets::tls::v3::{
+            TlsParameters as EnvoyTlsParameters, tls_parameters::TlsProtocol as EnvoyTlsProtocol,
+        };
+
+        let auto = TlsParameters::try_from(EnvoyTlsParameters::default()).unwrap();
+        assert_eq!(auto.supported_version(), &[TlsVersion::TLSv1_3]);
+
+        let max_only_12 = TlsParameters::try_from(EnvoyTlsParameters {
+            tls_maximum_protocol_version: EnvoyTlsProtocol::TlSv12 as i32,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(max_only_12.supported_version(), &[TlsVersion::TLSv1_2]);
+
+        TlsParameters::try_from(EnvoyTlsParameters {
+            tls_minimum_protocol_version: EnvoyTlsProtocol::TlSv13 as i32,
+            tls_maximum_protocol_version: EnvoyTlsProtocol::TlSv12 as i32,
+            ..Default::default()
+        })
+        .unwrap_err();
+
+        let curves = TlsParameters::try_from(EnvoyTlsParameters {
+            ecdh_curves: vec!["X25519MLKEM768:X25519".into(), "P-384".into(), "secp384r1".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            curves.ecdh_curves,
+            vec![KeyExchangeGroup::X25519MLKEM768, KeyExchangeGroup::X25519, KeyExchangeGroup::P384]
+        );
+
+        TlsParameters::try_from(EnvoyTlsParameters {
+            tls_maximum_protocol_version: EnvoyTlsProtocol::TlSv12 as i32,
+            ecdh_curves: vec!["X25519MLKEM768".into()],
+            ..Default::default()
+        })
+        .unwrap_err();
+
+        TlsParameters::try_from(EnvoyTlsParameters { ecdh_curves: vec!["unknown".into()], ..Default::default() })
+            .unwrap_err();
     }
 }

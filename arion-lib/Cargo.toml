@@ -59,7 +59,6 @@ pingora-timeout.workspace = true
 pretty-duration.workspace = true
 rustc-hash.workspace = true
 rustls-pemfile.workspace = true
-rustls-webpki.workspace = true
 scopeguard.workspace = true
 thread-id.workspace = true
 thread_local.workspace = true
@@ -102,7 +101,6 @@ reqwest.workspace = true
 sse-stream.workspace = true
 aws-lc-rs.workspace = true
 moka = { workspace = true, features = ["sync"] }
-rustls-platform-verifier = { workspace = true }
 contatori = { workspace = true, optional = true }
 pingora = { workspace = true, features = ["time"] }
 arion-wasm-types = { workspace = true, optional = true }
